@@ -6,7 +6,7 @@ For example, a tool returns a 30,000-token JSON document. The model receives a s
 
 **Compatibility** · Java 21+ · Spring AI 2.1.0 · Spring Boot 4.2.0
 
-[Architecture en français](docs/architecture-spring-ai-2.1.md) · [Research on agent implementations](research/agent-tool-outputs.md)
+[Architecture en français](docs/architecture-spring-ai-2.1.md) · [Research on agent implementations](research/agent-tool-outputs.md) · [Agent benchmarks](#agent-benchmark-with-and-without-storage)
 
 ## Quick start
 
@@ -218,6 +218,171 @@ Custom `ToolResultStore` implementations should override both `read` and `openSt
 - The original tool response is already materialized in memory. Paginate at the source for very large datasets. Choose JDBC for shared access across instances unless they share a private filesystem.
 
 ## Performance measurements
+
+### Agent benchmark with and without storage
+
+We ran **168 tasks** (467 model calls) through Spring AI `ChatClient.call()` with PostgreSQL 17 and four OpenAI models. The agent chose which tools to call and in what order. A tracking task asked for an eight-character code from a delivery manifest. The receipt task required using that code with a second business tool. The target row was between 50% and 62.5% of the way through each synthetic manifest. The four sizes averaged 506, 23,330, 330,628 and 1,059,273 serialized bytes.
+
+- **Off** disables the advisor and sends the full result.
+- **Defaults** uses a 4,096-token threshold, a 512-token preview and 2,048-token pages.
+- **Compact** keeps the threshold and sets `preview-tokens=128` and `page-tokens=256`. We skipped Compact for the small manifest because it stays inline.
+
+Each row covers 12 attempts, including incorrect answers. For each scenario, we used three different manifests and repeated the same three tasks across modes and models. Exact means the agent used the required business tools and returned only the expected code. Tokens and costs include **every model turn**, repeated history, tool definitions and generated output. Time covers the entire client call, including network and tool execution. Prices project the measured mean cost to 1,000 tasks with an equal mix of the four models. The change is relative to Off.
+
+| Task · rows | Store | Exact | Turns | Tokens | Mean s | Median s | USD / 1,000 | Δ cost |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tracking · 6 | Off | 12/12 | 2.0 | 429 | 2.33 | 2.18 | 1.44 | — |
+| Tracking · 6 | Defaults | 12/12 | 2.0 | 989 | 3.62 | 3.05 | 3.00 | +107.6% |
+| Tracking · 300 | Off | 12/12 | 2.0 | 8,058 | 2.30 | 2.24 | 28.13 | — |
+| Tracking · 300 | Defaults | 12/12 | 3.0 | 3,387 | 4.29 | 4.13 | 13.69 | -51.3% |
+| Tracking · 300 | Compact | 12/12 | 3.0 | 1,735 | 4.52 | 4.22 | 5.80 | -79.4% |
+| Receipt · 300 | Off | 12/12 | 3.0 | 16,058 | 3.41 | 3.19 | 29.75 | — |
+| Receipt · 300 | Defaults | 12/12 | 4.0 | 5,793 | 9.39 | 6.57 | 14.90 | -49.9% |
+| Receipt · 300 | Compact | 12/12 | 4.0 | 2,497 | 5.78 | 6.11 | 8.10 | -72.8% |
+| Tracking · 4,260 | Off | 11/12 | 1.9 | 101,510 | 3.65 | 3.07 | 361.19 | — |
+| Tracking · 4,260 | Defaults | 12/12 | 3.0 | 2,943 | 4.57 | 4.47 | 8.75 | -97.58% |
+| Tracking · 4,260 | Compact | 12/12 | 3.0 | 1,734 | 4.49 | 4.79 | 5.81 | -98.39% |
+| Tracking · 13,650 | Off | 12/12 | 2.0 | 354,085 | 5.03 | 4.83 | 2,456.19 | — |
+| Tracking · 13,650 | Defaults | 12/12 | 3.0 | 2,811 | 4.98 | 5.14 | 8.59 | -99.65% |
+| Tracking · 13,650 | Compact | 12/12 | 3.0 | 1,737 | 4.23 | 4.50 | 5.79 | -99.76% |
+
+**When to enable storage.** On six rows, the retrieval tool definitions added 560 input tokens across two calls even though the result stayed inline. If results are always small, disable storage with `spring.ai.tool-result-store.enabled=false`. For a 300-row tracking lookup, Compact cut cost by 79% but added a model turn and took 4.52 s instead of 2.30 s. Across the 96 tasks that stored a manifest, the agent used `grep_tool_result` 52 times and `read_tool_result` 44 times. All 96 returned the exact code.
+
+**At about 1 MiB**, Compact reduced total tokens by 99.51% and estimated cost by 99.76%. Sending the full manifest triggered long-context pricing and an average of 353,944 cache-write tokens per task. Compact was faster in 8 of 12 pairs. Mean time fell from 7.67 to 5.21 s for Astra but rose from 2.62 to 5.52 s for Sol. These tasks required one short lookup. Summarizing a whole document may require many pages.
+
+<details>
+<summary>Per-model results and timing variation</summary>
+
+Values are means over three runs. SD is the sample standard deviation. A single slow API call can substantially affect a three-run mean. For example, one Terra call took 37.51 s. That receipt task took 43.06 s, which raised the four-model mean with Defaults to 9.39 s (median 6.57 s).
+
+Sol answered once without calling the manifest tool, reporting that it was unavailable. The table includes that attempt. On the 11 matched 4,260-row cases where all modes succeeded, mean cost per 1,000 tasks was USD 393.98 with Off, USD 8.61 with Defaults and USD 5.96 with Compact. The corresponding mean times were 3.85, 4.59 and 4.33 s.
+
+| Model | Task · rows | Store | Exact | Tokens | Seconds, mean ± SD | USD / 1,000 |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Luna | Tracking · 6 | Off | 3/3 | 429 | 1.48 ± 0.24 | 0.052 |
+| Luna | Tracking · 6 | Defaults | 3/3 | 989 | 1.36 ± 0.08 | 0.108 |
+| Luna | Tracking · 300 | Off | 3/3 | 8,058 | 2.05 ± 1.26 | 1.014 |
+| Luna | Tracking · 300 | Defaults | 3/3 | 2,354 | 2.12 ± 0.20 | 0.265 |
+| Luna | Tracking · 300 | Compact | 3/3 | 1,640 | 2.24 ± 0.05 | 0.192 |
+| Luna | Receipt · 300 | Off | 3/3 | 16,058 | 2.30 ± 0.34 | 1.111 |
+| Luna | Receipt · 300 | Defaults | 3/3 | 3,440 | 2.88 ± 0.24 | 0.410 |
+| Luna | Receipt · 300 | Compact | 3/3 | 2,385 | 2.84 ± 0.15 | 0.279 |
+| Luna | Tracking · 4,260 | Off | 3/3 | 110,717 | 5.88 ± 2.90 | 13.845 |
+| Luna | Tracking · 4,260 | Defaults | 3/3 | 2,349 | 2.45 ± 0.34 | 0.263 |
+| Luna | Tracking · 4,260 | Compact | 3/3 | 1,642 | 2.28 ± 0.25 | 0.193 |
+| Luna | Tracking · 13,650 | Off | 3/3 | 354,105 | 5.19 ± 0.74 | 88.531 |
+| Luna | Tracking · 13,650 | Defaults | 3/3 | 2,369 | 2.27 ± 0.11 | 0.266 |
+| Luna | Tracking · 13,650 | Compact | 3/3 | 1,654 | 2.22 ± 0.15 | 0.195 |
+| Terra | Tracking · 6 | Off | 3/3 | 429 | 2.59 ± 0.77 | 0.521 |
+| Terra | Tracking · 6 | Defaults | 3/3 | 989 | 4.26 ± 1.00 | 1.081 |
+| Terra | Tracking · 300 | Off | 3/3 | 8,058 | 2.25 ± 0.21 | 10.136 |
+| Terra | Tracking · 300 | Defaults | 3/3 | 2,942 | 5.33 ± 2.01 | 3.459 |
+| Terra | Tracking · 300 | Compact | 3/3 | 1,648 | 3.88 ± 0.44 | 1.940 |
+| Terra | Receipt · 300 | Off | 3/3 | 16,058 | 3.27 ± 0.37 | 10.719 |
+| Terra | Receipt · 300 | Defaults | 3/3 | 5,797 | 19.98 ± 20.01 | 4.986 |
+| Terra | Receipt · 300 | Compact | 3/3 | 2,370 | 6.53 ± 0.68 | 2.758 |
+| Terra | Tracking · 4,260 | Off | 3/3 | 110,717 | 2.52 ± 0.22 | 138.453 |
+| Terra | Tracking · 4,260 | Defaults | 3/3 | 2,943 | 4.99 ± 1.55 | 3.453 |
+| Terra | Tracking · 4,260 | Compact | 3/3 | 1,639 | 4.49 ± 0.68 | 1.916 |
+| Terra | Tracking · 13,650 | Off | 3/3 | 354,078 | 4.64 ± 0.47 | 885.112 |
+| Terra | Tracking · 13,650 | Defaults | 3/3 | 2,369 | 4.61 ± 0.48 | 2.660 |
+| Terra | Tracking · 13,650 | Compact | 3/3 | 1,648 | 3.98 ± 0.22 | 1.934 |
+| Sol | Tracking · 6 | Off | 3/3 | 429 | 2.20 ± 0.35 | 1.041 |
+| Sol | Tracking · 6 | Defaults | 3/3 | 989 | 2.95 ± 0.17 | 2.161 |
+| Sol | Tracking · 300 | Off | 3/3 | 8,058 | 1.90 ± 0.29 | 20.271 |
+| Sol | Tracking · 300 | Defaults | 3/3 | 4,125 | 4.05 ± 0.13 | 10.219 |
+| Sol | Tracking · 300 | Compact | 3/3 | 1,828 | 4.45 ± 0.40 | 4.235 |
+| Sol | Receipt · 300 | Off | 3/3 | 16,058 | 3.13 ± 0.25 | 21.437 |
+| Sol | Receipt · 300 | Defaults | 3/3 | 6,967 | 6.42 ± 0.11 | 10.836 |
+| Sol | Receipt · 300 | Compact | 3/3 | 2,738 | 5.45 ± 0.88 | 6.255 |
+| Sol | Tracking · 4,260 | Off | 2/3 | 73,888 | 1.82 ± 0.27 | 184.822 |
+| Sol | Tracking · 4,260 | Defaults | 3/3 | 4,127 | 4.42 ± 0.13 | 10.217 |
+| Sol | Tracking · 4,260 | Compact | 3/3 | 1,827 | 5.35 ± 0.89 | 4.233 |
+| Sol | Tracking · 13,650 | Off | 3/3 | 354,078 | 2.62 ± 0.04 | 1,770.223 |
+| Sol | Tracking · 13,650 | Defaults | 3/3 | 4,140 | 6.11 ± 0.77 | 10.256 |
+| Sol | Tracking · 13,650 | Compact | 3/3 | 1,822 | 5.52 ± 0.61 | 4.198 |
+| Astra | Tracking · 6 | Off | 3/3 | 429 | 3.06 ± 0.17 | 4.165 |
+| Astra | Tracking · 6 | Defaults | 3/3 | 989 | 5.92 ± 4.81 | 8.645 |
+| Astra | Tracking · 300 | Off | 3/3 | 8,058 | 2.99 ± 0.16 | 81.085 |
+| Astra | Tracking · 300 | Defaults | 3/3 | 4,125 | 5.64 ± 0.48 | 40.816 |
+| Astra | Tracking · 300 | Compact | 3/3 | 1,823 | 7.51 ± 1.79 | 16.835 |
+| Astra | Receipt · 300 | Off | 3/3 | 16,058 | 4.95 ± 0.36 | 85.749 |
+| Astra | Receipt · 300 | Defaults | 3/3 | 6,968 | 8.27 ± 1.52 | 43.353 |
+| Astra | Receipt · 300 | Compact | 3/3 | 2,497 | 8.31 ± 1.17 | 23.099 |
+| Astra | Tracking · 4,260 | Off | 3/3 | 110,717 | 4.39 ± 0.33 | 1,107.621 |
+| Astra | Tracking · 4,260 | Defaults | 3/3 | 2,352 | 6.41 ± 1.60 | 21.056 |
+| Astra | Tracking · 4,260 | Compact | 3/3 | 1,827 | 5.84 ± 1.18 | 16.909 |
+| Astra | Tracking · 13,650 | Off | 3/3 | 354,078 | 7.67 ± 0.26 | 7,080.892 |
+| Astra | Tracking · 13,650 | Defaults | 3/3 | 2,364 | 6.92 ± 0.21 | 21.165 |
+| Astra | Tracking · 13,650 | Compact | 3/3 | 1,825 | 5.21 ± 0.30 | 16.829 |
+
+</details>
+
+<details>
+<summary>Token accounting, cache prices and test conditions</summary>
+
+Mean tokens per task, rounded independently. Each row covers all turns, including requests that sent the same tool result again. Output already includes reasoning. There were no 12-hour writes.
+
+| Task · rows | Store | Regular input | Cache read | 30 min write | Output | Of which reasoning |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Tracking · 6 | Off | 405.7 | 0.0 | 0.0 | 23.0 | 0.0 |
+| Tracking · 6 | Defaults | 965.7 | 0.0 | 0.0 | 23.0 | 0.0 |
+| Tracking · 300 | Off | 111.0 | 0.0 | 7,922.3 | 24.3 | 0.0 |
+| Tracking · 300 | Defaults | 1,697.7 | 0.0 | 1,616.8 | 72.2 | 0.0 |
+| Tracking · 300 | Compact | 1,663.2 | 0.0 | 0.0 | 71.7 | 0.0 |
+| Receipt · 300 | Off | 115.0 | 7,923.3 | 7,971.3 | 48.7 | 0.0 |
+| Receipt · 300 | Defaults | 1,621.8 | 1,846.5 | 2,228.4 | 96.2 | 0.0 |
+| Receipt · 300 | Compact | 2,399.0 | 0.0 | 0.0 | 98.2 | 0.0 |
+| Tracking · 4,260 | Off | 110.8 | 0.0 | 101,377.2 | 22.0 | 0.0 |
+| Tracking · 4,260 | Defaults | 1,948.2 | 0.0 | 924.2 | 70.3 | 0.0 |
+| Tracking · 4,260 | Compact | 1,662.6 | 0.0 | 0.0 | 71.1 | 0.0 |
+| Tracking · 13,650 | Off | 111.0 | 0.0 | 353,944.0 | 29.8 | 6.2 |
+| Tracking · 13,650 | Defaults | 2,043.5 | 0.0 | 694.8 | 72.3 | 0.0 |
+| Tracking · 13,650 | Compact | 1,666.4 | 0.0 | 0.0 | 70.9 | 0.0 |
+
+On 16 December 2026, we used the [OpenAI Standard rates](https://developers.openai.com/api/docs/pricing/) below in USD per million tokens. For **each call**, we subtracted `cached_tokens` and `cache_write_tokens` from `input_tokens` to obtain ordinary input. We priced each category exactly once using the [cache usage counters](https://developers.openai.com/api/docs/guides/prompt-caching/) and the reported write lifetime. When a single call exceeded 272,000 input tokens, the input, read and write rates doubled and the output rate rose by 50% for that entire call. These are usage-based estimates excluding taxes, credits, storage and application infrastructure.
+
+| Model | Input | Cache read | 30 min write | 12 h write | Output |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `gpt-6-luna` | 0.1 | 0.01 | 0.125 | 0.25 | 0.5 |
+| `gpt-6.1-terra` | 1 | 0.05 | 1.25 | 2.5 | 5 |
+| `gpt-6.2-sol` | 2 | 0.1 | 2.5 | 5 | 10 |
+| `gpt-6.3-astra` | 8 | 0.4 | 10 | 20 | 40 |
+
+Across all tasks the API reported 198,258 ordinary input tokens (USD 0.54362), 117,238 cache reads (USD 0.01774), 5,720,150 writes at 30 minutes (USD 34.72114) and 9,524 output tokens (USD 0.13091). The output included 75 reasoning tokens. Twelve calls crossed the long-context threshold, all with storage disabled.
+
+The test used library revision `b191a07`, Spring AI 2.1, Java 21, two Java tools and a local adapter from the OpenAI chat client to the Responses API. The adapter set `strict=false` for function schemas. We used low reasoning effort, implicit 30-minute caching, a distinct cache key per task, `store=false`, 768 output tokens per call, at most six calls and no automatic retries. Each trial started with empty history. For 6 and 300 rows we varied the order of Off and Defaults. Compact followed those runs for 300 rows. For larger inputs we rotated the three modes across repetitions. A separate local inference test shared the host for part of the campaign.
+
+The 467 calls cost an estimated USD 35.4134. A separate Luna setup call (108 input and 14 output tokens, USD 0.0000178) was excluded after a local metrics collection error. The scripted replays and other model checks below are separate experiments.
+
+</details>
+
+### Choosing a retrieval strategy
+
+For short, structured lookups, first check whether the source accepts a filter. If the tool can only return a large document, a short preview and a literal search can keep subsequent prompts small.
+
+This control used 180 scripted Spring AI tasks with the same PostgreSQL store and data as the agent tests. Each cell averages ten successful tasks. The numbers are cumulative CL100K_BASE estimates for the compact JSON containing the actual `messages` and `tools` sent to a local test endpoint. This isolates payload size from model decisions. Provider chat formatting, generated output, inference time and cache discounts are excluded.
+
+| Strategy | Tracking, 6 rows | Tracking, 300 rows | Receipt, 300 rows |
+| --- | ---: | ---: | ---: |
+| Full result, store disabled | 603 | 8,623 | 17,126 |
+| Default store, use a grep snippet | 1,285 | 2,787 | 4,049 |
+| Same with `preview-tokens=128` | 1,285 | 2,073 | 2,976 |
+| Default store, read at first match | — | 4,589 | 7,652 |
+| Same with `page-tokens=256` | — | 2,976 | 4,427 |
+| Same with both smaller limits | — | 2,260 | 3,357 |
+| Filter by ticket in the source tool, store disabled | 474 | 475 | 822 |
+
+The two retrieval schemas added about 341 tokens per call even when the small result passed through unchanged. For the larger exports, the tracking code fit in the grep snippet. Smaller pages also helped when reading directly at a match. If an answer needs a longer passage, reducing either limit can add model calls. The last row changes the source tool's API and requires server-side filtering.
+
+<details>
+<summary>Tool selection on two smaller models</summary>
+
+We repeated the 6-row and both 300-row tasks three times per mode (Off and Defaults). On AI Horde, `koboldcpp/gemma-4-E4B-it` reached a final answer in 8 of 18 attempts. Four answers were exact and seven included the expected code. HTTP 403, 502 or 503 errors interrupted the other ten attempts. On a local CPU, `Qwen3-1.7B-Q4_K_M` completed all 18 attempts. Nine responses included the expected code and none met the exact output requirement.
+
+Qwen3 supplied a JSON pointer for plain text in all six first searches on stored manifests. The original calls reused a cached prefix. We replayed those decisions with the same seeds and a cold prompt cache, changing the `pointer` description on both tools to “Optional JSON Pointer. Omit for text and when searching the whole result. Only use a path known to exist.” This added 26 prompt tokens. Valid first lookups went from 0/6 to 6/6. A valid lookup required the right reference and ticket, a zero starting offset and no nonempty pointer. This checks one tool choice only. The experiment ran outside the library and did not cover JSON documents.
+
+</details>
 
 ### Concurrent replay
 
