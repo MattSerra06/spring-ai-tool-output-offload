@@ -18,11 +18,14 @@ import io.github.mattserra06.ai.toolresult.ToolResultLimits;
  * @param timeToLive retention period from the original write
  * @param cleanupInterval delay between expiration sweeps
  * @param directory private local directory, defaulting to ~/.spring-ai/tool-results
+ * @param maxScanChars UTF-16 units to search per literal query, excluding initial seek
+ * and lookahead
  */
 @ConfigurationProperties(ToolResultStoreProperties.PREFIX)
 public record ToolResultStoreProperties(@DefaultValue("true") boolean enabled, @DefaultValue("auto") Type type,
 		@DefaultValue("4096") int maxResultTokens, Integer maxBatchTokens, Integer previewTokens, Integer pageTokens,
-		@DefaultValue("1h") Duration timeToLive, @DefaultValue("10m") Duration cleanupInterval, Path directory) {
+		@DefaultValue("1h") Duration timeToLive, @DefaultValue("10m") Duration cleanupInterval, Path directory,
+		@DefaultValue("1048576") int maxScanChars) {
 
 	public static final String PREFIX = "spring.ai.tool-result-store";
 
@@ -46,6 +49,6 @@ public record ToolResultStoreProperties(@DefaultValue("true") boolean enabled, @
 
 	ToolResultLimits limits() {
 		return new ToolResultLimits(this.maxResultTokens, this.maxBatchTokens, this.previewTokens, this.pageTokens,
-				this.timeToLive);
+				this.timeToLive, this.maxScanChars);
 	}
 }

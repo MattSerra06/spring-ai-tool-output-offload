@@ -2,6 +2,7 @@ package io.github.mattserra06.ai.toolresult.autoconfigure;
 
 import java.nio.file.Path;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.commons.logging.LogFactory;
@@ -14,6 +15,7 @@ import org.springframework.ai.model.tool.autoconfigure.ToolCallingAutoConfigurat
 import org.springframework.ai.tokenizer.JTokkitTokenCountEstimator;
 import org.springframework.ai.tokenizer.TokenCountEstimator;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBooleanProperty;
@@ -71,30 +73,48 @@ public class ToolResultStoreAutoConfiguration {
 		return builder;
 	}
 
-	@FunctionalInterface
-	interface Cleanup extends AutoCloseable {
-
-		@Override
-		void close();
-
-	}
-
 	@Bean(destroyMethod = "close")
 	Cleanup toolResultCleanup(ToolResultStore store, ToolResultStoreProperties properties) {
 		long delay = properties.cleanupInterval().toMillis();
 		Assert.isTrue(delay > 0, "cleanup-interval must be at least 1ms");
-		var executor = Executors
+		return new Cleanup(store, delay);
+	}
+
+	static final class Cleanup implements SmartInitializingSingleton, AutoCloseable {
+
+		private final ScheduledExecutorService executor = Executors
 			.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("tool-result-cleanup").factory());
-		executor.scheduleWithFixedDelay(() -> {
+
+		private final ToolResultStore store;
+
+		private final long delayMillis;
+
+		Cleanup(ToolResultStore store, long delayMillis) {
+			this.store = store;
+			this.delayMillis = delayMillis;
+		}
+
+		@Override
+		public void afterSingletonsInstantiated() {
+			// Wait for schema initialization, then sweep even on short-lived deployments.
+			this.executor.scheduleWithFixedDelay(this::deleteExpired, 0, this.delayMillis, TimeUnit.MILLISECONDS);
+		}
+
+		private void deleteExpired() {
 			try {
-				store.deleteExpired();
+				this.store.deleteExpired();
 			}
 			catch (RuntimeException ex) {
 				LogFactory.getLog(ToolResultStoreAutoConfiguration.class)
 					.warn("Tool result cleanup failed (" + ex.getClass().getSimpleName() + ")");
 			}
-		}, delay, delay, TimeUnit.MILLISECONDS);
-		return executor::shutdownNow;
+		}
+
+		@Override
+		public void close() {
+			this.executor.shutdownNow();
+		}
+
 	}
 
 }

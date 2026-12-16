@@ -18,8 +18,8 @@ import org.springframework.util.Assert;
 import org.springframework.util.CollectionUtils;
 
 /**
- * Spring AI's tool loop with a request-scoped reader. Only the manager used inside this
- * loop is decorated. Explicit tool advisors and manual execution stay independent.
+ * Spring AI's tool loop with request-scoped retrieval tools. Only the manager used inside
+ * this loop is decorated. Explicit tool advisors and manual execution stay independent.
  */
 public final class ToolResultAdvisor extends ToolCallingAdvisor {
 
@@ -28,10 +28,20 @@ public final class ToolResultAdvisor extends ToolCallingAdvisor {
 	private final ToolResultScopeResolver scopeResolver;
 
 	private ToolResultAdvisor(ToolCallingManager manager, ToolExecutionEligibilityChecker checker, int order,
-			boolean history, ToolResultProcessor processor, ToolResultScopeResolver scopeResolver) {
-		super(new ToolResultStoringManager(manager, processor), checker, order, history);
+			boolean conversationHistoryEnabled, ToolResultProcessor processor, ToolResultScopeResolver scopeResolver) {
+		super(new ToolResultStoringManager(manager, processor), checker, order, conversationHistoryEnabled);
 		this.processor = processor;
 		this.scopeResolver = scopeResolver;
+	}
+
+	/**
+	 * Keep the inherited return type so previously compiled clients also fail fast.
+	 * @deprecated Use {@link #builder(ToolResultProcessor)} to enable result storage.
+	 */
+	@Deprecated
+	public static ToolCallingAdvisor.Builder<?> builder() {
+		throw new IllegalStateException(
+				"ToolResultAdvisor requires a processor. Use ToolResultAdvisor.builder(processor)");
 	}
 
 	public static Builder builder(ToolResultProcessor processor) {
@@ -49,7 +59,7 @@ public final class ToolResultAdvisor extends ToolCallingAdvisor {
 	}
 
 	// ToolCallingAdvisor captures options before doInitializeLoop, so install the
-	// callback before entering its loop. Never reuse a reader from another request.
+	// callbacks before entering its loop. Never reuse a reader from another request.
 	private ChatClientRequest prepare(ChatClientRequest request) {
 		if (!(request.prompt().getOptions() instanceof ToolCallingChatOptions options)) {
 			return request;
@@ -59,14 +69,17 @@ public final class ToolResultAdvisor extends ToolCallingAdvisor {
 			return request;
 		}
 		var tools = new ArrayList<>(callbacks);
-		tools.removeIf(ReadToolResultCallback.class::isInstance);
+		tools.removeIf(tool -> tool instanceof ReadToolResultCallback || tool instanceof GrepToolResultCallback);
 		for (var callback : tools) {
-			Assert.state(!ReadToolResultCallback.NAME.equals(callback.getToolDefinition().name()),
-					"Tool name read_tool_result is reserved by Spring AI Tool Result Store");
+			String name = callback.getToolDefinition().name();
+			Assert.state(!ReadToolResultCallback.NAME.equals(name) && !GrepToolResultCallback.NAME.equals(name),
+					() -> "Tool name " + name + " is reserved by Spring AI Tool Result Store");
 		}
 		String scope = this.scopeResolver.resolve(request);
-		Assert.hasText(scope, "ToolResultScopeResolver must return a non-empty scope");
-		tools.add(this.processor.reader(scope));
+		ToolResultKey.checkScope(scope);
+		var reader = this.processor.reader(scope);
+		tools.add(reader);
+		tools.add(this.processor.grep(reader));
 		var updated = options.mutate().toolCallbacks(tools).build();
 		// Prompt.mutate() rebuilds prior tool results from the legacy text view.
 		return ChatClientRequest.builder()

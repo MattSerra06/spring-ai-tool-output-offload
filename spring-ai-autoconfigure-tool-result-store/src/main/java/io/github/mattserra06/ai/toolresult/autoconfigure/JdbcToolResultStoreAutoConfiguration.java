@@ -13,8 +13,11 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Condition;
 import org.springframework.context.annotation.ConditionContext;
 import org.springframework.context.annotation.Conditional;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.type.AnnotatedTypeMetadata;
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 
 import io.github.mattserra06.ai.toolresult.ToolResultStore;
 import io.github.mattserra06.ai.toolresult.jdbc.JdbcToolResultStore;
@@ -45,7 +48,22 @@ public class JdbcToolResultStoreAutoConfiguration {
 	@Bean
 	PropertiesBasedDataSourceScriptDatabaseInitializer<JdbcToolResultStoreProperties> toolResultSchemaInitializer(
 			DataSource dataSource, JdbcToolResultStoreProperties properties) {
-		return new PropertiesBasedDataSourceScriptDatabaseInitializer<>(dataSource, properties);
+		return new PropertiesBasedDataSourceScriptDatabaseInitializer<>(dataSource, properties) {
+
+			@Override
+			protected void customize(ResourceDatabasePopulator populator) {
+				// Only customize the bundled schema when Boot actually initializes it.
+				if (JdbcToolResultStore.SCHEMA.equals(properties.getSchema())) {
+					String database = new JdbcTemplate(dataSource)
+						.execute((ConnectionCallback<String>) connection -> connection.getMetaData()
+							.getDatabaseProductName());
+					if ("PostgreSQL".equals(database)) {
+						populator.addScript(new ClassPathResource("postgresql.sql", JdbcToolResultStore.class));
+					}
+				}
+			}
+
+		};
 	}
 
 	@Bean

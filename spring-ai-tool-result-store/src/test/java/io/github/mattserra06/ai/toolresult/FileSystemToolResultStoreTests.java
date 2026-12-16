@@ -1,7 +1,9 @@
 package io.github.mattserra06.ai.toolresult;
 
 import java.io.EOFException;
+import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
@@ -11,12 +13,46 @@ import java.time.ZoneOffset;
 import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class FileSystemToolResultStoreTests {
+
+	@Test
+	@EnabledOnOs({ OS.LINUX, OS.MAC })
+	void refusesSymlinkToAnotherScopesResult(@TempDir Path directory) throws Exception {
+		var store = new FileSystemToolResultStore(directory);
+		var ref = UUID.randomUUID();
+		var first = ToolResultKey.of("user/a", ref);
+		var second = ToolResultKey.of("user/b", ref);
+		store.save(first, "private", Instant.now().plusSeconds(60));
+		Files.createSymbolicLink(directory.resolve(second.value() + ".result"),
+				directory.resolve(first.value() + ".result"));
+		assertThatThrownBy(() -> store.openStream(second, 0)).isInstanceOf(UncheckedIOException.class);
+		assertThatThrownBy(() -> store.read(second, 0, 10)).isInstanceOf(UncheckedIOException.class);
+	}
+
+	@Test
+	void streamsOnlyContentFromTheRequestedByteOffset(@TempDir Path directory) throws Exception {
+		var store = new FileSystemToolResultStore(directory);
+		var key = ToolResultKey.of("user/a", UUID.randomUUID());
+		assertThat(store.openStream(key, 0)).isEmpty();
+		String suffix = "🚀\u0000\n世界".repeat(10000);
+		store.save(key, "é" + suffix, Instant.now().plusSeconds(60));
+		var stream = store.openStream(key, 2).orElseThrow();
+		try (stream) {
+			assertThat(stream.readAllBytes()).isEqualTo(suffix.getBytes(StandardCharsets.UTF_8));
+		}
+		assertThatThrownBy(stream::read).isInstanceOf(IOException.class);
+		try (var empty = store.openStream(key, Long.MAX_VALUE - Long.BYTES).orElseThrow()) {
+			assertThat(empty.read()).isEqualTo(-1);
+		}
+		assertThatThrownBy(() -> store.openStream(key, -1)).isInstanceOf(IllegalArgumentException.class);
+	}
 
 	@Test
 	void removesOnlyStaleStagingFiles(@TempDir Path directory) throws Exception {
@@ -60,6 +96,7 @@ class FileSystemToolResultStoreTests {
 		assertThat(store.find(ToolResultKey.of("user/b", ref))).isEmpty();
 		var later = new FileSystemToolResultStore(directory, Clock.fixed(now.plusSeconds(5), ZoneOffset.UTC));
 		assertThat(later.find(key)).isEmpty();
+		assertThat(later.openStream(key, 0)).isEmpty();
 		assertThat(later.read(key, 0, 100)).isEmpty();
 		Files.writeString(directory.resolve("other.result"), "untouched");
 		later.deleteExpired();

@@ -1,5 +1,7 @@
 package io.github.mattserra06.ai.toolresult;
 
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Arrays;
@@ -14,6 +16,21 @@ public interface ToolResultStore {
 	void save(ToolResultKey key, String content, Instant expiresAt);
 
 	Optional<String> find(ToolResultKey key);
+
+	/**
+	 * Open the raw UTF-8 bytes starting at a zero-based byte offset. The caller must
+	 * close the stream. At or beyond EOF return a present empty stream. Return an empty
+	 * Optional only for a missing or expired result. Override this for bounded-memory
+	 * scans, as the default implementation loads the entire result once.
+	 */
+	default Optional<InputStream> openStream(ToolResultKey key, long byteOffset) {
+		checkRange(byteOffset, 0);
+		return find(key).map(value -> {
+			byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+			int start = (int) Math.min(byteOffset, bytes.length);
+			return new ByteArrayInputStream(bytes, start, bytes.length - start);
+		});
+	}
 
 	/**
 	 * Read exactly length bytes or all remaining bytes if fewer are available. At or

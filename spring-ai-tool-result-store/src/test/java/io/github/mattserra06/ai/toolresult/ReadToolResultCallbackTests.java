@@ -83,7 +83,7 @@ class ReadToolResultCallbackTests {
 		var first = ToolResultText.JSON.readTree(reader.call(input(0, "")));
 		int next = first.get("nextOffset").intValue();
 		assertThat(reader.call(input(next, "/text")))
-			.isEqualTo(TEXT.page("開始🚀" + "bonjour ".repeat(500), next, "", 128));
+			.isEqualTo(TEXT.renderPage(("開始🚀" + "bonjour ".repeat(500)).substring(next), next, 128).json());
 		assertThat(reader.call(input(2, ""))).contains("text");
 		assertThat(reader.call(input(0, ""))).isEqualTo(first.toString());
 	}

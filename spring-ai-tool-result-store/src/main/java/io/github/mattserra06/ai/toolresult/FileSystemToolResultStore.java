@@ -3,6 +3,7 @@ package io.github.mattserra06.ai.toolresult;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
@@ -84,13 +85,36 @@ public final class FileSystemToolResultStore implements ToolResultStore {
 	@Override
 	public Optional<byte[]> read(ToolResultKey key, long offset, int length) {
 		ToolResultStore.checkRange(offset, length);
-		try (var channel = Files.newByteChannel(path(key), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
-				var in = new DataInputStream(Channels.newInputStream(channel))) {
-			if (in.readLong() <= this.clock.millis()) {
-				return Optional.empty();
+		try (var in = openStream(key, offset).orElse(null)) {
+			return in == null ? Optional.empty() : Optional.of(in.readNBytes(length));
+		}
+		catch (IOException ex) {
+			throw new UncheckedIOException(ex);
+		}
+	}
+
+	@Override
+	public Optional<InputStream> openStream(ToolResultKey key, long byteOffset) {
+		ToolResultStore.checkRange(byteOffset, 0);
+		try {
+			var channel = Files.newByteChannel(path(key), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
+			boolean opened = false;
+			try {
+				var in = new DataInputStream(Channels.newInputStream(channel));
+				if (in.readLong() <= this.clock.millis()) {
+					return Optional.empty();
+				}
+				if (byteOffset > 0) {
+					channel.position(Math.min(Long.BYTES + byteOffset, channel.size()));
+				}
+				opened = true;
+				return Optional.of(in);
 			}
-			channel.position(Long.BYTES + offset);
-			return Optional.of(in.readNBytes(length));
+			finally {
+				if (!opened) {
+					channel.close();
+				}
+			}
 		}
 		catch (NoSuchFileException ex) {
 			return Optional.empty();

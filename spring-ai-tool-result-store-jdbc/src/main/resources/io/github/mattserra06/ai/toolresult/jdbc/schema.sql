@@ -1,3 +1,4 @@
+-- On PostgreSQL also apply postgresql.sql to enable efficient byte-range reads.
 CREATE TABLE IF NOT EXISTS AI_TOOL_RESULT (
     RESULT_KEY VARCHAR(64) PRIMARY KEY,
     CONTENT BYTEA NOT NULL,

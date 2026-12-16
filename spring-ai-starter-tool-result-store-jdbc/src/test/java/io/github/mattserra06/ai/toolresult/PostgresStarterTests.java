@@ -1,6 +1,7 @@
 package io.github.mattserra06.ai.toolresult;
 
 import java.time.Instant;
+import java.util.Map;
 import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
@@ -58,12 +59,30 @@ class PostgresStarterTests {
 				assertThat(ctx.getBean(ToolCallingManager.class)).isNotInstanceOf(ToolResultStoringManager.class);
 				assertThat(ctx.getBean(JdbcTemplate.class).queryForObject("SELECT current_schema()", String.class))
 					.isEqualTo(schema);
+				assertThat(ctx.getBean(JdbcTemplate.class).queryForObject("""
+						SELECT attstorage FROM pg_attribute
+						WHERE attrelid = 'ai_tool_result'::regclass AND attname = 'content'
+						""", String.class)).isEqualTo("e");
 				var store = ctx.getBean(ToolResultStore.class);
 				assertThat(store).isInstanceOf(JdbcToolResultStore.class);
-				var key = ToolResultKey.of("starter", UUID.randomUUID());
-				store.save(key, "postgres", Instant.now().plusSeconds(60));
-				assertThat(store.find(key)).contains("postgres");
+				verifySearch(store, ctx.getBean(ToolResultProcessor.class));
 			});
+	}
+
+	// The first code point of the literal spans two 64 KiB JDBC fetches.
+	private void verifySearch(ToolResultStore store, ToolResultProcessor processor) {
+		var reader = processor.reader("starter");
+		var ref = UUID.randomUUID();
+		String prefix = "界".repeat(21845);
+		String content = prefix + "🚀\u0000found" + prefix;
+		store.save(reader.key(ref), content, Instant.now().plusSeconds(60));
+		String request = ToolResultText.JSON.writeValueAsString(Map.of("ref", ref, "query", "🚀\u0000"));
+		var result = ToolResultText.JSON.readTree(processor.grep(reader).call(request));
+		int offset = result.at("/matches/0/offset").asInt(-1);
+		assertThat(offset).isEqualTo(prefix.length());
+		var page = reader.call(ToolResultText.JSON.writeValueAsString(Map.of("ref", ref, "offset", offset)));
+		assertThat(ToolResultText.JSON.readTree(page).get("content").asString()).startsWith("🚀\u0000found");
+		assertThat(processor.grep(processor.reader("another")).call(request)).contains("Unknown or expired");
 	}
 
 }

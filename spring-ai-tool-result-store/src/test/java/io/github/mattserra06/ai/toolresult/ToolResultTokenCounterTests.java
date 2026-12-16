@@ -1,0 +1,49 @@
+package io.github.mattserra06.ai.toolresult;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.ai.tokenizer.JTokkitTokenCountEstimator;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class ToolResultTokenCounterTests {
+
+	private static final JTokkitTokenCountEstimator ESTIMATOR = new JTokkitTokenCountEstimator();
+
+	private final ToolResultText text = new ToolResultText(ESTIMATOR);
+
+	@Test
+	void keepsSupplementaryCharactersIntactAcrossWindows() {
+		String first = "x".repeat(ToolResultTokenCounter.WINDOW - 1);
+		String second = "🚀" + " y".repeat(100);
+		assertThat(this.text.count(first + second)).isEqualTo(ESTIMATOR.estimate(first) + ESTIMATOR.estimate(second));
+	}
+
+	@Test
+	void handlesReservedLiteralsInLaterWindows() {
+		String first = "x".repeat(ToolResultTokenCounter.WINDOW);
+		String second = "🚀<|endoftext|>東京";
+		assertThat(this.text.count(first + second)).isEqualTo(ESTIMATOR.estimate(first) + this.text.count(second));
+	}
+
+	@Test
+	void countsLargeUnbrokenInputInWindows() {
+		String alphabet = "abcdefghijklmnopqrstuvwxyz";
+		String input = alphabet.repeat(100_000);
+		int expected = ESTIMATOR.estimate(alphabet) * 100_000;
+		assertThat(this.text.count(input)).isBetween(expected - 500, expected + 500);
+	}
+
+	@Test
+	void passesTheWholeInputToCustomEstimatorsEvenWhenTheyExtendJTokkit() {
+		String input = "🚀".repeat(ToolResultTokenCounter.WINDOW);
+		var estimator = new JTokkitTokenCountEstimator() {
+			@Override
+			public int estimate(String text) {
+				assertThat(text).isSameAs(input);
+				return 17;
+			}
+		};
+		assertThat(new ToolResultText(estimator).count(input)).isEqualTo(17);
+	}
+
+}

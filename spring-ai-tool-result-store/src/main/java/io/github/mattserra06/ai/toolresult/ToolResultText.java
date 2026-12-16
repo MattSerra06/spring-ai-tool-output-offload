@@ -24,32 +24,14 @@ final class ToolResultText {
 
 	static final String UNAVAILABLE = JSON.writeValueAsString(Map.of("truncated", true, "recoverable", false));
 
-	private final TokenCountEstimator estimator;
+	private final ToolResultTokenCounter counter;
 
 	ToolResultText(TokenCountEstimator estimator) {
-		this.estimator = estimator;
+		this.counter = new ToolResultTokenCounter(estimator);
 	}
 
 	int count(String text) {
-		// JTokkit rejects reserved token literals even inside an ordinary tool result.
-		// Count across separate spans without changing the displayed or stored text.
-		try {
-			return this.estimator.estimate(text);
-		}
-		catch (UnsupportedOperationException ex) {
-			int marker = text.indexOf("<|");
-			if (marker < 0) {
-				throw ex;
-			}
-			int tokens = 0;
-			int start = 0;
-			while (marker >= 0) {
-				tokens += this.estimator.estimate(text.substring(start, marker + 1));
-				start = marker + 1;
-				marker = text.indexOf("<|", start);
-			}
-			return tokens + this.estimator.estimate(text.substring(start));
-		}
+		return this.counter.count(text);
 	}
 
 	Measured measure(String value) {
@@ -66,6 +48,7 @@ final class ToolResultText {
 		if (reference != null) {
 			fields.put("ref", reference.toString());
 			fields.put("read", ReadToolResultCallback.NAME);
+			fields.put("grep", GrepToolResultCallback.NAME);
 		}
 		else {
 			fields.put("recoverable", false);
@@ -78,31 +61,18 @@ final class ToolResultText {
 		}).orElse(compact);
 	}
 
-	String page(String text, int offset, String query, int budget) {
-		if (offset < 0 || offset > text.length() || offset != boundary(text, offset)) {
-			return error("Invalid offset");
-		}
-		int start = query.isEmpty() ? offset : text.indexOf(query, offset);
-		int matchEnd = start + query.length();
-		if (start < 0 || start != boundary(text, start) || matchEnd != boundary(text, matchEnd)) {
-			return error("No match");
-		}
-		return renderPage(text, start, start, budget).json();
-	}
-
-	// start indexes the supplied window. offset indexes the original text.
-	Page renderPage(String text, int start, int offset, int budget) {
-		var result = fit(text.length() - start, budget, length -> {
-			int end = boundary(text, start + length);
+	Page renderPage(String text, int offset, int budget) {
+		var result = fit(text.length(), budget, length -> {
+			int end = boundary(text, length);
 			var fields = new LinkedHashMap<String, Object>();
 			fields.put("offset", offset);
-			fields.put("content", text.substring(start, end));
+			fields.put("content", text.substring(0, end));
 			if (end < text.length()) {
-				fields.put("nextOffset", offset + (end - start));
+				fields.put("nextOffset", offset + end);
 			}
 			return JSON.writeValueAsString(fields);
 		});
-		return result.map(fit -> new Page(fit.value(), boundary(text, start + fit.length()) - start))
+		return result.map(fit -> new Page(fit.value(), boundary(text, fit.length())))
 			.orElseGet(() -> new Page(error("Token budget too small"), 0));
 	}
 

@@ -1,8 +1,11 @@
 package io.github.mattserra06.ai.toolresult.jdbc;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
 
@@ -26,6 +29,8 @@ import io.github.mattserra06.ai.toolresult.ToolResultStore;
 public final class JdbcToolResultStore implements ToolResultStore {
 
 	public static final String SCHEMA = "classpath:io/github/mattserra06/ai/toolresult/jdbc/schema.sql";
+
+	private static final int CHUNK_SIZE = 64 * 1024;
 
 	private final JdbcTemplate jdbc;
 
@@ -76,6 +81,13 @@ public final class JdbcToolResultStore implements ToolResultStore {
 	}
 
 	@Override
+	public Optional<InputStream> openStream(ToolResultKey key, long byteOffset) {
+		// PostgreSQL's JDBC driver materializes bytea even with getBinaryStream().
+		// Fetch bounded slices without holding a connection between reads.
+		return read(key, byteOffset, CHUNK_SIZE).map(bytes -> new ResultInputStream(key, byteOffset, bytes));
+	}
+
+	@Override
 	public void deleteExpired() {
 		execute(() -> this.jdbc.update("DELETE FROM AI_TOOL_RESULT WHERE EXPIRES_AT <= ?", this.clock.millis()));
 	}
@@ -104,6 +116,62 @@ public final class JdbcToolResultStore implements ToolResultStore {
 				connection.releaseSavepoint(savepoint);
 			}
 		});
+	}
+
+	private final class ResultInputStream extends InputStream {
+
+		private final ToolResultKey key;
+
+		private long offset;
+
+		private byte[] chunk;
+
+		private int position;
+
+		private ResultInputStream(ToolResultKey key, long offset, byte[] chunk) {
+			this.key = key;
+			this.offset = offset;
+			this.chunk = chunk;
+		}
+
+		@Override
+		public int read() throws IOException {
+			return ensureAvailable() ? Byte.toUnsignedInt(this.chunk[this.position++]) : -1;
+		}
+
+		@Override
+		public int read(byte[] target, int start, int length) throws IOException {
+			Objects.checkFromIndexSize(start, length, target.length);
+			if (length == 0) {
+				return 0;
+			}
+			if (!ensureAvailable()) {
+				return -1;
+			}
+			int count = Math.min(length, this.chunk.length - this.position);
+			System.arraycopy(this.chunk, this.position, target, start, count);
+			this.position += count;
+			return count;
+		}
+
+		private boolean ensureAvailable() throws IOException {
+			if (this.chunk == null) {
+				throw new IOException("Stream closed");
+			}
+			if (this.position == this.chunk.length && this.chunk.length == CHUNK_SIZE) {
+				this.chunk = JdbcToolResultStore.this.read(this.key, this.offset + CHUNK_SIZE, CHUNK_SIZE)
+					.orElseThrow(() -> new IOException("Tool result expired or removed during read"));
+				this.offset += CHUNK_SIZE;
+				this.position = 0;
+			}
+			return this.position < this.chunk.length;
+		}
+
+		@Override
+		public void close() {
+			this.chunk = null;
+		}
+
 	}
 
 }

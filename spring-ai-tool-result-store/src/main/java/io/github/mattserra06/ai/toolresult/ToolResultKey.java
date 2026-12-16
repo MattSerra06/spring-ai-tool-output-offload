@@ -18,9 +18,13 @@ public record ToolResultKey(String value) {
 		Assert.isTrue(value != null && value.matches("[0-9a-f]{64}"), "Invalid tool result key");
 	}
 
-	public static ToolResultKey of(String scope, UUID reference) {
+	static void checkScope(String scope) {
 		Assert.hasText(scope, "A non-empty tool result scope is required");
 		Assert.isTrue(StandardCharsets.UTF_8.newEncoder().canEncode(scope), "Invalid Unicode in tool result scope");
+	}
+
+	public static ToolResultKey of(String scope, UUID reference) {
+		checkScope(scope);
 		Assert.notNull(reference, "A reference is required");
 		try {
 			var digest = MessageDigest.getInstance("SHA-256");

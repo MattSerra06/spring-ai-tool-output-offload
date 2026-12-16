@@ -1,0 +1,176 @@
+package io.github.mattserra06.ai.toolresult;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.ai.tokenizer.JTokkitTokenCountEstimator;
+import tools.jackson.databind.JsonNode;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class ToolResultSearchTests {
+
+	private static final ToolResultText TEXT = new ToolResultText(new JTokkitTokenCountEstimator());
+
+	private final UUID ref = UUID.randomUUID();
+
+	private final TrackingStore store = new TrackingStore();
+
+	private final ReadToolResultCallback reader = new ReadToolResultCallback("scope", this.store, TEXT, 128);
+
+	private final GrepToolResultCallback grep = new GrepToolResultCallback(this.reader);
+
+	@Test
+	void searchAndJumpResumeWithTwoBoundedReads() {
+		String prefix = "日本é🚀".repeat(9000);
+		this.store.source = prefix + "needle" + prefix;
+		for (String query : new String[] { "needle", "" }) {
+			int offset = query.isEmpty() ? prefix.length() - 3 : 0;
+			int expected = query.isEmpty() ? offset : prefix.length();
+			for (int i = 0; i < 3; i++) {
+				var page = parse(this.reader.call(input(offset, i == 0 ? query : "", "")));
+				assertThat(page.path("offset").asInt()).isEqualTo(expected);
+				String content = page.path("content").asString();
+				assertThat(this.store.source.substring(expected)).startsWith(content);
+				expected += content.length();
+				offset = page.get("nextOffset").asInt();
+				assertThat(offset).isEqualTo(expected);
+			}
+		}
+		assertThat(this.store.loads).isEqualTo(2);
+		assertThat(this.store.ranges).isEqualTo(4);
+	}
+
+	@Test
+	void grepPaginatesEscapedMatchesWithoutLossAndOpensEveryHitByByteRange() {
+		String prefix = "a".repeat(16383);
+		String unit = ".*🚀" + "\u0000".repeat(94);
+		this.store.source = prefix + unit.repeat(25);
+		int offset = 0;
+		var hits = new ArrayList<Integer>();
+		do {
+			var page = parse(this.grep.call(input(offset, ".*🚀", "")));
+			for (var match : page.get("matches")) {
+				int hit = match.get("offset").asInt();
+				hits.add(hit);
+				var read = parse(this.reader.call(input(hit, "", "")));
+				assertThat(read.get("content").asString()).startsWith(".*🚀");
+			}
+			int next = page.path("nextOffset").asInt(-1);
+			assertThat(next == -1 || next > offset).isTrue();
+			offset = next;
+		}
+		while (offset >= 0);
+		assertThat(hits).hasSize(25);
+		for (int i = 0; i < hits.size(); i++) {
+			assertThat(hits.get(i)).isEqualTo(prefix.length() + i * unit.length());
+		}
+		assertThat(this.store.ranges).isEqualTo(25);
+	}
+
+	@Test
+	void matchesALongRepeatedPrefixAcrossBuffers() {
+		String query = "a".repeat(1023) + "b";
+		this.store.source = "a".repeat(1048576) + "b";
+		var page = parse(this.grep.call(input(0, query, "")));
+		assertThat(page.at("/matches/0/offset").asInt()).isEqualTo(1048576 - 1023);
+		assertThat(page.has("nextOffset")).isFalse();
+	}
+
+	@Test
+	void continuesEmptyPagesAndMatchesAcrossScanBoundary() {
+		this.store.source = "ab🚀cdneedle";
+		var limited = new ReadToolResultCallback("scope", this.store, TEXT, 128, 3);
+		var search = new GrepToolResultCallback(limited);
+		var first = parse(search.call(input(0, "needle", "")));
+		assertThat(first.get("matches").size()).isZero();
+		assertThat(first.get("nextOffset").asInt()).isEqualTo(4);
+		var second = parse(search.call(input(4, "needle", "")));
+		assertThat(second.at("/matches/0/offset").asInt()).isEqualTo(6);
+		assertThat(second.has("nextOffset")).isFalse();
+		assertThat(parse(limited.call(input(0, "needle", ""))).get("nextOffset").asInt()).isEqualTo(4);
+		assertThat(parse(limited.call(input(4, "needle", ""))).get("content").asString()).isEqualTo("needle");
+	}
+
+	@Test
+	void rejectsMalformedUnicodeOffsetsAndInvalidQueries() {
+		this.store.source = "🚀";
+		assertThat(this.reader.call(input(1, "", ""))).contains("Invalid offset");
+		assertThat(this.reader.call(input(3, "", ""))).contains("Invalid offset");
+		assertThat(this.grep.call(input(0, "", ""))).contains("literal query");
+		assertThat(this.grep.call(input(0, "a".repeat(1025), ""))).contains("literal query");
+		for (String half : new String[] { "🚀".substring(0, 1), "🚀".substring(1) }) {
+			assertThat(this.reader.call(input(0, half, ""))).contains("literal query");
+		}
+		this.store.source = "{\"key\":\"\\ud800\"}";
+		assertThat(this.grep.call(input(2, "x", "/key"))).contains("error");
+	}
+
+	@Test
+	void selectedOffsetsNeverContaminateTheRawCursorOrBypassExpiry() {
+		this.store.source = "{\"data\":\"界abcabc\"}";
+		var selected = parse(this.grep.call(input(0, "abc", "/data")));
+		assertThat(selected.at("/matches/1/offset").asInt()).isEqualTo(4);
+		assertThat(parse(this.reader.call(input(4, "", ""))).get("content").asString())
+			.isEqualTo(this.store.source.substring(4));
+		assertThat(this.reader.call(input(0, "", "/missing"))).contains("not found");
+		var raw = parse(this.grep.call(input(0, "abc", "")));
+		this.store.source = null;
+		assertThat(this.reader.call(input(raw.at("/matches/0/offset").asInt(), "", ""))).contains("expired");
+		assertThat(this.grep.call(input(0, "abc", ""))).contains("expired");
+	}
+
+	private JsonNode parse(String json) {
+		assertThat(TEXT.count(json)).isLessThanOrEqualTo(128);
+		assertThat(json).doesNotContain("\"error\"");
+		return ToolResultText.JSON.readTree(json);
+	}
+
+	private String input(int offset, String query, String pointer) {
+		return ToolResultText.JSON
+			.writeValueAsString(Map.of("ref", this.ref, "offset", offset, "query", query, "pointer", pointer));
+	}
+
+	private static class TrackingStore implements ToolResultStore {
+
+		private String source;
+
+		private int loads;
+
+		private int ranges;
+
+		@Override
+		public Optional<String> find(ToolResultKey key) {
+			this.loads++;
+			return Optional.ofNullable(this.source);
+		}
+
+		@Override
+		public Optional<byte[]> read(ToolResultKey key, long offset, int length) {
+			this.ranges++;
+			assertThat(length).isLessThan(1600);
+			return Optional.ofNullable(this.source).map(value -> {
+				byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+				return Arrays.copyOfRange(bytes, (int) offset, Math.min(bytes.length, (int) offset + length));
+			});
+		}
+
+		@Override
+		public void save(ToolResultKey key, String content, Instant expiry) {
+			throw new AssertionError();
+		}
+
+		@Override
+		public void deleteExpired() {
+			throw new AssertionError();
+		}
+
+	}
+
+}

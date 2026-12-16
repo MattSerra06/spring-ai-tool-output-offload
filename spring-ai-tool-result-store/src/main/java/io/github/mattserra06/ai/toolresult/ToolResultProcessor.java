@@ -51,7 +51,12 @@ public final class ToolResultProcessor {
 	}
 
 	ReadToolResultCallback reader(String scope) {
-		return new ReadToolResultCallback(scope, this.store, this.text, this.limits.pageTokens());
+		return new ReadToolResultCallback(scope, this.store, this.text, this.limits.pageTokens(),
+				this.limits.maxScanChars());
+	}
+
+	GrepToolResultCallback grep(ReadToolResultCallback reader) {
+		return new GrepToolResultCallback(reader);
 	}
 
 	ToolExecutionResult process(Prompt prompt, ToolExecutionResult result) {
@@ -71,28 +76,58 @@ public final class ToolResultProcessor {
 			return result;
 		}
 		var parts = batch.getParts();
+		var required = new ArrayList<Candidate>();
 		var candidates = new ArrayList<Candidate>();
 		var pages = new ArrayList<Candidate>();
 		long total = 0;
-		boolean oversized = false;
+		boolean oversizedPage = false;
 		for (int i = 0; i < parts.size(); i++) {
 			if (parts.get(i) instanceof ToolResultPart part && part.content().size() == 1
 					&& part.content().getFirst() instanceof TextPart value) {
 				int tokens = this.text.count(value.text());
 				total += tokens;
-				boolean page = ReadToolResultCallback.NAME.equals(part.name());
-				oversized |= tokens > (page ? this.limits.pageTokens() : this.limits.maxResultTokens());
-				(page ? pages : candidates).add(new Candidate(i, part, value, tokens));
+				var item = new Candidate(i, part, value, tokens);
+				if (ReadToolResultCallback.NAME.equals(part.name())
+						|| GrepToolResultCallback.NAME.equals(part.name())) {
+					oversizedPage |= tokens > this.limits.pageTokens();
+					pages.add(item);
+				}
+				else if (tokens > this.limits.maxResultTokens()) {
+					required.add(item);
+				}
+				else {
+					candidates.add(item);
+				}
 			}
 		}
-		if (!oversized && total <= this.limits.maxBatchTokens()) {
+		if (required.isEmpty() && !oversizedPage && total <= this.limits.maxBatchTokens()) {
 			return result;
 		}
 		var updated = new ArrayList<>(parts);
-		// Reserve the smallest useful response first. A full preview can be larger
-		// than a result that only needs replacing because of the batch limit.
-		candidates.sort(Comparator.comparingInt(Candidate::tokens).reversed());
 		var replacements = new ArrayList<Replacement>();
+		// Once mandatory references are accounted for, retry repeatable reads before
+		// risking the loss of an action result if storage fails.
+		total = reduceResults(required, reader, replacements, total);
+		total = reducePages(pages, updated, total);
+		if (total > this.limits.maxBatchTokens()) {
+			total = reduceResults(candidates, reader, replacements, total);
+		}
+		if (total > this.limits.maxBatchTokens()) {
+			throw new IllegalStateException("Tool batch exceeds max-batch-tokens even after reduction. "
+					+ "Tools have already run. Increase the budget or reduce parallel calls.");
+		}
+		applyPreviews(replacements, updated, (int) (this.limits.maxBatchTokens() - total));
+		var messages = new ArrayList<>(history);
+		messages.set(messages.size() - 1,
+				ToolResponseMessage.builder().parts(updated).metadata(batch.getMetadata()).build());
+		return ToolExecutionResult.builder().conversationHistory(messages).returnDirect(false).build();
+	}
+
+	// Reserve the smallest useful response first. A full preview can be larger
+	// than a result that only needs replacing because of the batch limit.
+	private long reduceResults(List<Candidate> candidates, ReadToolResultCallback reader,
+			List<Replacement> replacements, long total) {
+		candidates.sort(Comparator.comparingInt(Candidate::tokens).reversed());
 		for (Candidate item : candidates) {
 			if (item.tokens() <= this.limits.maxResultTokens() && total <= this.limits.maxBatchTokens()) {
 				break;
@@ -122,19 +157,10 @@ public final class ToolResultProcessor {
 			replacements.add(new Replacement(item, ref, compact));
 			total += compact.tokens() - item.tokens();
 		}
-		total = reducePages(pages, updated, total);
-		if (total > this.limits.maxBatchTokens()) {
-			throw new IllegalStateException("Tool batch exceeds max-batch-tokens even after reduction. "
-					+ "Tools have already run. Increase the budget or reduce parallel calls.");
-		}
-		applyPreviews(replacements, updated, (int) (this.limits.maxBatchTokens() - total));
-		var messages = new ArrayList<>(history);
-		messages.set(messages.size() - 1,
-				ToolResponseMessage.builder().parts(updated).metadata(batch.getMetadata()).build());
-		return ToolExecutionResult.builder().conversationHistory(messages).returnDirect(false).build();
+		return total;
 	}
 
-	// Never store pages from the reader itself.
+	// Never store pages from the reader or search tool.
 	private long reducePages(List<Candidate> pages, List<MessagePart> parts, long total) {
 		if (pages.isEmpty()) {
 			return total;

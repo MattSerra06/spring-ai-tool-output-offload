@@ -1,18 +1,22 @@
 package io.github.mattserra06.ai.toolresult.jdbc;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.UUID;
 
 import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.DefaultResourceLoader;
+import org.springframework.core.io.Resource;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -29,12 +33,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class JdbcToolResultStoreTests {
 
 	@Test
-	void h2() {
+	void h2() throws IOException {
 		verifyStore(new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1", "sa", ""));
 	}
 
 	@Test
-	void nonAutoCommitConnections() {
+	void nonAutoCommitConnections() throws IOException {
 		verifyStore(new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1", "sa", "") {
 			@Override
 			public Connection getConnection() throws SQLException {
@@ -47,14 +51,15 @@ class JdbcToolResultStoreTests {
 
 	@Test
 	@EnabledIfEnvironmentVariable(named = "TOOL_RESULTS_TEST_POSTGRES_URL", matches = "jdbc:postgresql:.*")
-	void postgres() {
+	void postgres() throws IOException {
 		verifyStore(new DriverManagerDataSource(System.getenv("TOOL_RESULTS_TEST_POSTGRES_URL"),
-				System.getenv("TOOL_RESULTS_TEST_POSTGRES_USER"),
-				System.getenv("TOOL_RESULTS_TEST_POSTGRES_PASSWORD")));
+				System.getenv("TOOL_RESULTS_TEST_POSTGRES_USER"), System.getenv("TOOL_RESULTS_TEST_POSTGRES_PASSWORD")),
+				new ClassPathResource("postgresql.sql", JdbcToolResultStore.class));
 	}
 
-	private void verifyStore(DataSource dataSource) {
+	private void verifyStore(DataSource dataSource, Resource... extraScripts) throws IOException {
 		var schema = new ResourceDatabasePopulator(new DefaultResourceLoader().getResource(JdbcToolResultStore.SCHEMA));
+		schema.addScripts(extraScripts);
 		schema.execute(dataSource);
 		schema.execute(dataSource);
 		Instant now = Instant.parse("2026-01-01T10:00:00Z");
@@ -65,15 +70,33 @@ class JdbcToolResultStoreTests {
 		String data = "texte\u0000\n🚀".repeat(20000);
 		store.save(key, data, now.plusSeconds(5));
 		assertThat(store.find(key)).contains(data);
+		byte[] bytes = data.getBytes(StandardCharsets.UTF_8);
+		try (var stream = store.openStream(key, 7).orElseThrow()) {
+			assertThat(stream.read()).isEqualTo(0xf0);
+			assertThat(stream.readAllBytes()).isEqualTo(Arrays.copyOfRange(bytes, 8, bytes.length));
+			assertThat(stream.read()).isEqualTo(-1);
+		}
+		try (var empty = store.openStream(key, Long.MAX_VALUE - Long.BYTES).orElseThrow()) {
+			assertThat(empty.read()).isEqualTo(-1);
+		}
+		assertThat(store.openStream(ToolResultKey.of("user/b", ref), 0)).isEmpty();
 		assertThat(store.read(key, 7, 4).orElseThrow()).isEqualTo("🚀".getBytes(StandardCharsets.UTF_8));
-		assertThat(store.read(key, data.getBytes(StandardCharsets.UTF_8).length, 10).orElseThrow()).isEmpty();
+		assertThat(store.read(key, bytes.length, 10).orElseThrow()).isEmpty();
 		assertThat(store.read(ToolResultKey.of("user/b", ref), 0, 10)).isEmpty();
 		assertThat(store.find(ToolResultKey.of("user/b", ref))).isEmpty();
 		var later = new JdbcToolResultStore(jdbc, Clock.fixed(now.plusSeconds(5), ZoneOffset.UTC));
 		assertThat(later.find(key)).isEmpty();
+		assertThat(later.openStream(key, 0)).isEmpty();
 		assertThat(later.read(key, 0, 100)).isEmpty();
 		assertThat(store.find(key)).isPresent();
-		later.deleteExpired();
+		// The second slice is fetched lazily. Never report a truncated scan as EOF.
+		var stream = store.openStream(key, 0).orElseThrow();
+		try (stream) {
+			later.deleteExpired();
+			assertThat(stream.read()).isEqualTo('t');
+			assertThatThrownBy(stream::readAllBytes).isInstanceOf(IOException.class);
+		}
+		assertThatThrownBy(stream::read).isInstanceOf(IOException.class);
 		assertThat(store.find(key)).isEmpty();
 
 		var supports = new TransactionTemplate(new JdbcTransactionManager(dataSource));

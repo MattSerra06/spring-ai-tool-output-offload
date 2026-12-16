@@ -10,6 +10,8 @@ import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
@@ -153,15 +155,6 @@ class ToolResultProcessorTests {
 	}
 
 	@Test
-	void rejectsOffsetsAndLiteralMatchesSplittingSurrogatePairs() {
-		var text = new ToolResultText(ESTIMATOR);
-		String rocket = "🚀";
-		assertThat(text.page(rocket, 1, "", 128)).contains("Invalid offset");
-		assertThat(text.page(rocket, 0, rocket.substring(1), 128)).contains("No match");
-		assertThat(text.page(rocket, 0, rocket.substring(0, 1), 128)).contains("No match");
-	}
-
-	@Test
 	void keepsSmallResultsAndRewritesOnlyLargestInAnOversizedBatch() {
 		var processor = processor();
 		var prompt = prompt(processor.reader("a"));
@@ -237,9 +230,8 @@ class ToolResultProcessorTests {
 		assertThat(reader.call("{\"ref\":\"../../secret\"}")).contains("error");
 	}
 
-	@Test
-	void writeFailureNeverAdvertisesANonexistentReference() {
-		var store = new ToolResultStore() {
+	private ToolResultStore failingStore() {
+		return new ToolResultStore() {
 			public void save(ToolResultKey key, String value, Instant expiry) {
 				throw new IllegalStateException();
 			}
@@ -251,7 +243,44 @@ class ToolResultProcessorTests {
 			public void deleteExpired() {
 			}
 		};
-		var processor = new ToolResultProcessor(store, ESTIMATOR, LIMITS);
+	}
+
+	private ToolExecutionResult actionAndPage(String action, String name, String page) {
+		var message = ToolResponseMessage.builder()
+			.result(new ToolResultPart("1", "save", List.of(TextPart.of(action)), false, null, Map.of()))
+			.result(new ToolResultPart("2", name, List.of(TextPart.of(page)), false, null, Map.of()))
+			.build();
+		return ToolExecutionResult.builder().conversationHistory(List.of(message)).returnDirect(false).build();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { ReadToolResultCallback.NAME, GrepToolResultCallback.NAME })
+	void preservesAnActionWhenARetryablePageCanBeReducedDuringAnOutage(String name) {
+		var limits = new ToolResultLimits(200, 200, 128, 150, Duration.ofMinutes(1));
+		var processor = new ToolResultProcessor(failingStore(), ESTIMATOR, limits);
+		String action = " x".repeat(150);
+		String page = " y".repeat(150);
+		assertThat(ESTIMATOR.estimate(action)).isEqualTo(150);
+		assertThat(ESTIMATOR.estimate(page)).isEqualTo(150);
+		var rows = texts(processor.process(prompt(processor.reader("a")), actionAndPage(action, name, page)));
+		assertThat(rows.getFirst()).isEqualTo(action);
+		assertThat(rows.getLast()).contains("Read fewer pages");
+		assertThat(rows.stream().mapToInt(ESTIMATOR::estimate).sum()).isLessThanOrEqualTo(200);
+	}
+
+	@Test
+	void leavesThePageIntactWhenTheMandatoryReferenceMakesRoomForIt() {
+		var processor = processor();
+		String page = " y".repeat(150);
+		var input = actionAndPage(" x".repeat(900), ReadToolResultCallback.NAME, page);
+		var rows = texts(processor.process(prompt(processor.reader("a")), input));
+		assertThat(rows.getFirst()).contains("read_tool_result");
+		assertThat(rows.getLast()).isEqualTo(page);
+	}
+
+	@Test
+	void writeFailureNeverAdvertisesANonexistentReference() {
+		var processor = new ToolResultProcessor(failingStore(), ESTIMATOR, LIMITS);
 		String notice = texts(processor.process(prompt(processor.reader("a")), batch(" z".repeat(500)))).getFirst();
 		assertThat(notice).contains("\"recoverable\":false").doesNotContain("\"ref\"");
 		assertThat(ESTIMATOR.estimate(notice)).isLessThanOrEqualTo(128);
