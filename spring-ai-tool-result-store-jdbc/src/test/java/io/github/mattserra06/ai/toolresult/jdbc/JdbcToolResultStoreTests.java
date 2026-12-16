@@ -7,6 +7,7 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
@@ -25,6 +26,8 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.jdbc.support.JdbcTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import io.github.mattserra06.ai.toolresult.ToolResultKey;
@@ -33,6 +36,44 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class JdbcToolResultStoreTests {
+
+	@Test
+	void interruptionStopsCleanupBetweenCommittedBatches() {
+		var source = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1", "sa", "");
+		new ResourceDatabasePopulator(new DefaultResourceLoader().getResource(JdbcToolResultStore.SCHEMA))
+			.execute(source);
+		var store = new JdbcToolResultStore(source);
+		for (int i = 0; i < 3; i++) {
+			store.save(ToolResultKey.of("user/a", UUID.randomUUID()), "expired", Instant.EPOCH);
+		}
+		var jdbc = new JdbcTemplate(source) {
+
+			@Override
+			public int update(String sql, Object... args) {
+				int deleted = super.update(sql, args);
+				TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+
+					@Override
+					public void afterCommit() {
+						Thread.currentThread().interrupt();
+					}
+
+				});
+				return deleted;
+			}
+
+		};
+		try {
+			new JdbcToolResultStore(jdbc, Clock.systemUTC(), 2).deleteExpired();
+			assertThat(Thread.currentThread().isInterrupted()).isTrue();
+		}
+		finally {
+			Thread.interrupted();
+		}
+		assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM AI_TOOL_RESULT", Integer.class)).isEqualTo(1);
+		store.deleteExpired();
+		assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM AI_TOOL_RESULT", Integer.class)).isZero();
+	}
 
 	@Test
 	void growsSlicesLazilyAndStopsAtExactChunkBoundaries() throws IOException {
@@ -168,6 +209,43 @@ class JdbcToolResultStoreTests {
 			status.setRollbackOnly();
 		});
 		assertThat(store.find(key)).isEmpty();
+		verifyBatchedCleanup(dataSource, now);
+		later.deleteExpired();
+	}
+
+	private void verifyBatchedCleanup(DataSource source, Instant now) {
+		var clock = Clock.fixed(now, ZoneOffset.UTC);
+		var store = new JdbcToolResultStore(new JdbcTemplate(source), clock);
+		var live = ToolResultKey.of("user/a", UUID.randomUUID());
+		store.save(live, "live", now.plusMillis(1));
+		for (int i = 0; i < 5; i++) {
+			store.save(ToolResultKey.of("user/a", UUID.randomUUID()), "expired", now);
+		}
+		var batches = new ArrayList<Integer>();
+		var jdbc = new JdbcTemplate(source) {
+
+			@Override
+			public int update(String sql, Object... args) {
+				int deleted = super.update(sql, args);
+				batches.add(deleted);
+				return deleted;
+			}
+
+		};
+		var cleaner = new JdbcToolResultStore(jdbc, clock, 2);
+		String expired = "SELECT COUNT(*) FROM AI_TOOL_RESULT WHERE EXPIRES_AT <= ?";
+		new TransactionTemplate(new JdbcTransactionManager(source)).executeWithoutResult(status -> {
+			cleaner.deleteExpired();
+			assertThat(batches).containsExactly(2, 2, 1);
+			assertThat(jdbc.queryForObject(expired, Integer.class, clock.millis())).isZero();
+			status.setRollbackOnly();
+		});
+		assertThat(jdbc.queryForObject(expired, Integer.class, clock.millis())).isEqualTo(5);
+		batches.clear();
+		cleaner.deleteExpired();
+		assertThat(batches).containsExactly(2, 2, 1);
+		assertThat(jdbc.queryForObject(expired, Integer.class, clock.millis())).isZero();
+		assertThat(store.find(live)).contains("live");
 	}
 
 }

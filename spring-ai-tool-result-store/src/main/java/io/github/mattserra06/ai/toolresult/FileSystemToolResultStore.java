@@ -25,8 +25,13 @@ import java.util.regex.Pattern;
 import org.springframework.util.Assert;
 
 /**
- * Stores an expiry timestamp followed by the UTF-8 result in a dedicated directory. Use a
- * directory writable only by the application account.
+ * File system implementation of {@link ToolResultStore} that publishes each result with
+ * an atomic move. Use a dedicated directory accessible only to the application account on
+ * a file system that supports atomic moves.
+ * <p>
+ * Each file contains an expiry timestamp in epoch milliseconds followed by the
+ * unencrypted UTF-8 result. Byte offsets are relative to the start of the result. The
+ * store checks expiry when it opens the file.
  */
 public final class FileSystemToolResultStore implements ToolResultStore {
 
@@ -41,10 +46,19 @@ public final class FileSystemToolResultStore implements ToolResultStore {
 
 	private final Clock clock;
 
+	/**
+	 * Create a store using the system UTC clock.
+	 * @param directory the private storage directory, created on the first write
+	 */
 	public FileSystemToolResultStore(Path directory) {
 		this(directory, Clock.systemUTC());
 	}
 
+	/**
+	 * Create a store with a clock for expiry checks and cleanup.
+	 * @param directory the private storage directory, created on the first write
+	 * @param clock the clock used to determine the current time
+	 */
 	public FileSystemToolResultStore(Path directory, Clock clock) {
 		Assert.notNull(directory, "A directory is required");
 		Assert.notNull(clock, "A clock is required");
@@ -129,6 +143,12 @@ public final class FileSystemToolResultStore implements ToolResultStore {
 		}
 	}
 
+	/**
+	 * Remove expired results and staging files last modified over an hour ago. If an
+	 * entry cannot be read or deleted, continue the sweep and report the first I/O
+	 * failure afterwards.
+	 * @throws UncheckedIOException if an I/O error occurs during cleanup
+	 */
 	@Override
 	public void deleteExpired() {
 		if (!Files.isDirectory(this.directory)) {

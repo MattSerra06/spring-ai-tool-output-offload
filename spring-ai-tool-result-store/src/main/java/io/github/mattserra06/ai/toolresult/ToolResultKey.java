@@ -9,11 +9,20 @@ import java.util.UUID;
 import org.springframework.util.Assert;
 
 /**
- * Opaque storage identifier derived from both the server's scope and the public
- * reference.
+ * Opaque identifier for a stored tool result. Use {@link #of(String, UUID)} to derive the
+ * key from the server's access scope and the reference shown to the model.
+ *
+ * @param value the SHA-256 digest encoded as 64 lowercase hexadecimal characters
+ * @see ToolResultScopeResolver
  */
 public record ToolResultKey(String value) {
 
+	/**
+	 * Reconstitute a key from its encoded value.
+	 * @param value the lowercase hexadecimal digest
+	 * @throws IllegalArgumentException if the value is not a 64-digit lowercase
+	 * hexadecimal string
+	 */
 	public ToolResultKey {
 		Assert.isTrue(value != null && value.matches("[0-9a-f]{64}"), "Invalid tool result key");
 	}
@@ -23,6 +32,15 @@ public record ToolResultKey(String value) {
 		Assert.isTrue(StandardCharsets.UTF_8.newEncoder().canEncode(scope), "Invalid Unicode in tool result scope");
 	}
 
+	/**
+	 * Derive a storage key for the given scope and reference. The same reference resolves
+	 * to a different key in each scope.
+	 * @param scope the trusted access scope for the request
+	 * @param reference the UUID issued for this result
+	 * @return the scoped storage key
+	 * @throws IllegalArgumentException if the scope is blank or contains malformed
+	 * Unicode, or the reference is {@code null}
+	 */
 	public static ToolResultKey of(String scope, UUID reference) {
 		checkScope(scope);
 		Assert.notNull(reference, "A reference is required");

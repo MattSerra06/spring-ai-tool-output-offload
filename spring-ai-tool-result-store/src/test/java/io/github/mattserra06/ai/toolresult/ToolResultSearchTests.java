@@ -1,6 +1,8 @@
 package io.github.mattserra06.ai.toolresult;
 
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -127,6 +129,45 @@ class ToolResultSearchTests {
 			var second = parse(search.call(input(3, query, "")));
 			assertThat(second.at("/matches/0/offset").asInt()).isEqualTo(3);
 		}
+	}
+
+	@Test
+	void verifiesEveryMatchEvenWhenOnlyTheSuffixMatchesEarlier() throws IOException {
+		// Both emoji share a low surrogate, so the final eight units are identical.
+		for (int length : new int[] { 9, 32, 33, 1024 }) {
+			String query = "a".repeat(length - 9) + "🚀1234567";
+			String decoy = "é".repeat(length - 9) + "🪀1234567";
+			String prefix = decoy + "界";
+			String source = prefix + query + decoy + query;
+			var scanner = new ToolResultScanner(new StringReader(source), 0, 0);
+			var literal = new ToolResultScanner.Literal(query);
+			for (int hit : new int[] { prefix.length(), source.length() - length }) {
+				assertThat(scanner.find(literal, source.length())).isTrue();
+				assertThat(scanner.offset()).isEqualTo(hit);
+				assertThat(scanner.byteOffset())
+					.isEqualTo(source.substring(0, hit).getBytes(StandardCharsets.UTF_8).length);
+				scanner.advance(length);
+			}
+			assertThat(scanner.hasMore()).isFalse();
+		}
+	}
+
+	@Test
+	void doesNotFetchTheNextBlockForAnAlreadyBufferedMatch() throws IOException {
+		String query = "a".repeat(31) + "b";
+		var source = new StringReader(query) {
+			@Override
+			public int read(char[] buffer, int offset, int length) throws IOException {
+				int count = super.read(buffer, offset, length);
+				if (count < 0) {
+					throw new AssertionError("Unexpected read past the match");
+				}
+				return count;
+			}
+		};
+		var scanner = new ToolResultScanner(source, 0, 0);
+		assertThat(scanner.find(query, query.length())).isTrue();
+		assertThat(scanner.offset()).isZero();
 	}
 
 	@Test

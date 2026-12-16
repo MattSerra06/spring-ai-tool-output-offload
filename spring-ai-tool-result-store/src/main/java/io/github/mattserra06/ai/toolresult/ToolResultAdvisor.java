@@ -18,8 +18,14 @@ import org.springframework.util.Assert;
 import org.springframework.util.CollectionUtils;
 
 /**
- * Spring AI's tool loop with request-scoped retrieval tools. Only the manager used inside
- * this loop is decorated. Explicit tool advisors and manual execution stay independent.
+ * A Spring AI tool loop that offers scoped access to stored results.
+ * <p>
+ * Register the builder with a {@link ToolResultProcessor} to keep large tool responses
+ * out of subsequent model calls. Each call or stream subscription gets its own retrieval
+ * callbacks. Only the manager inside this loop is decorated.
+ *
+ * @see ToolResultScopeResolver
+ * @see ToolResultStore
  */
 public final class ToolResultAdvisor extends ToolCallingAdvisor {
 
@@ -36,6 +42,8 @@ public final class ToolResultAdvisor extends ToolCallingAdvisor {
 
 	/**
 	 * Keep the inherited return type so previously compiled clients also fail fast.
+	 * @return never returns normally
+	 * @throws IllegalStateException always, because storage requires a processor
 	 * @deprecated Use {@link #builder(ToolResultProcessor)} to enable result storage.
 	 */
 	@Deprecated
@@ -44,6 +52,11 @@ public final class ToolResultAdvisor extends ToolCallingAdvisor {
 				"ToolResultAdvisor requires a processor. Use ToolResultAdvisor.builder(processor)");
 	}
 
+	/**
+	 * Create a builder that uses a fresh access scope for each request by default.
+	 * @param processor the processor that measures and stores tool results
+	 * @return a builder supporting Spring AI tool loop configuration
+	 */
 	public static Builder builder(ToolResultProcessor processor) {
 		return new Builder(processor);
 	}
@@ -100,6 +113,12 @@ public final class ToolResultAdvisor extends ToolCallingAdvisor {
 			this.processor = processor;
 		}
 
+		/**
+		 * Select a server-controlled scope for each request. Use this for sharing
+		 * references across authorized turns in the same conversation.
+		 * @param scopeResolver strategy for deriving the scope
+		 * @return this builder
+		 */
 		public Builder scopeResolver(ToolResultScopeResolver scopeResolver) {
 			Assert.notNull(scopeResolver, "A ToolResultScopeResolver is required");
 			this.scopeResolver = scopeResolver;

@@ -1,6 +1,7 @@
 package io.github.mattserra06.ai.toolresult;
 
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -8,6 +9,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
+import io.micrometer.core.instrument.DistributionSummary;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -24,6 +27,9 @@ import org.springframework.ai.tokenizer.JTokkitTokenCountEstimator;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyDouble;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 
 class ToolResultProcessorTests {
 
@@ -159,6 +165,7 @@ class ToolResultProcessorTests {
 		assertThatThrownBy(() -> processor.process(prompt(processor.reader("a")), input))
 			.isInstanceOf(IllegalStateException.class)
 			.hasMessageContaining("Tools have already run");
+		assertThat(this.directory).isEmptyDirectory();
 	}
 
 	@Test
@@ -313,6 +320,41 @@ class ToolResultProcessorTests {
 		assertThat(rows.getLast()).isEqualTo(page);
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void metricsFailuresCannotHideSavedResults(boolean failRegistration) {
+		var registry = new SimpleMeterRegistry() {
+			@Override
+			public DistributionSummary summary(String name, String... tags) {
+				if (failRegistration) {
+					throw new IllegalStateException("Registration failed");
+				}
+				var summary = mock(DistributionSummary.class);
+				doThrow(new IllegalStateException("Recording failed")).when(summary).record(anyDouble());
+				return summary;
+			}
+		};
+		var store = new FileSystemToolResultStore(this.directory);
+		var processor = new ToolResultProcessor(store, ESTIMATOR, LIMITS, Clock.systemUTC(), registry);
+		var reader = processor.reader("scope");
+		var input = " abc".repeat(900);
+		var preview = texts(processor.process(prompt(reader), batch(input))).getFirst();
+		var ref = UUID.fromString(ToolResultText.JSON.readTree(preview).get("ref").asString());
+		assertThat(store.find(reader.key(ref))).contains(input);
+	}
+
+	@Test
+	void countsFailedWritesWithoutClaimingAnySavings() {
+		var registry = new SimpleMeterRegistry();
+		var processor = new ToolResultProcessor(failingStore(), ESTIMATOR, LIMITS, Clock.systemUTC(), registry);
+		var result = processor.process(prompt(processor.reader("a")), batch(" z".repeat(500)));
+		assertThat(texts(result).getFirst()).contains("recoverable");
+		assertThat(registry.get("spring.ai.tool.result.storage.failures").tag("operation", "save").counter().count())
+			.isOne();
+		assertThat(registry.get("spring.ai.tool.result.stored.chars").summary().count()).isZero();
+		assertThat(registry.get("spring.ai.tool.result.reduced.tokens").summary().count()).isZero();
+	}
+
 	@Test
 	void writeFailureNeverAdvertisesANonexistentReference() {
 		var processor = new ToolResultProcessor(failingStore(), ESTIMATOR, LIMITS);
@@ -322,6 +364,19 @@ class ToolResultProcessorTests {
 		var multiple = batch(java.util.Collections.nCopies(8, " x".repeat(900)).toArray(String[]::new));
 		var rows = texts(processor.process(prompt(processor.reader("a")), multiple));
 		assertThat(rows).allSatisfy(row -> assertThat(row).contains("\"recoverable\":false").doesNotContain("\"ref\""));
+		assertThat(rows.stream().mapToInt(ESTIMATOR::estimate).sum()).isLessThanOrEqualTo(LIMITS.maxBatchTokens());
+	}
+
+	@Test
+	void keepsLaterActionResultsWhenAStorageFailureFreesEnoughSpace() {
+		var processor = new ToolResultProcessor(failingStore(), ESTIMATOR, LIMITS);
+		String first = " a".repeat(300);
+		String second = " b".repeat(280);
+		// A reference plus 580 tokens exceeds the budget. A failure notice fits.
+		var batch = batch(" z".repeat(500), first, second);
+		var rows = texts(processor.process(prompt(processor.reader("a")), batch));
+		assertThat(rows.getFirst()).contains("\"recoverable\":false");
+		assertThat(rows.subList(1, 3)).containsExactly(first, second);
 		assertThat(rows.stream().mapToInt(ESTIMATOR::estimate).sum()).isLessThanOrEqualTo(LIMITS.maxBatchTokens());
 	}
 

@@ -9,6 +9,8 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 import io.github.mattserra06.ai.toolresult.ToolResultLimits;
 
 /**
+ * Storage selection, token budgets and expiration settings for the tool loop.
+ *
  * @param enabled enable automatic result storage and retrieval
  * @param type select local files or JDBC, preferring JDBC when its module is installed
  * @param maxResultTokens threshold for a single tool response
@@ -29,6 +31,7 @@ public record ToolResultStoreProperties(@DefaultValue("true") boolean enabled, @
 
 	public static final String PREFIX = "spring.ai.tool-result-store";
 
+	/** Derive unset batch and page budgets from the individual ceiling. */
 	public ToolResultStoreProperties {
 		if (maxBatchTokens == null) {
 			maxBatchTokens = Math.max(8192, maxResultTokens);
@@ -41,9 +44,17 @@ public record ToolResultStoreProperties(@DefaultValue("true") boolean enabled, @
 		}
 	}
 
+	/** Select the built-in store when the application does not provide one. */
 	public enum Type {
 
-		AUTO, FILE, JDBC
+		/** Prefer JDBC when a single or primary data source is available. */
+		AUTO,
+
+		/** Use files in the configured private directory. */
+		FILE,
+
+		/** Require JDBC and fail startup if its prerequisites are missing. */
+		JDBC
 
 	}
 

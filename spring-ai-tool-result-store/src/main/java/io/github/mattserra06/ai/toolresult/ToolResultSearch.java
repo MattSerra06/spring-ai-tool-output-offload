@@ -5,8 +5,16 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
-/** Builds a token-bounded grep response, resuming before the first omitted match. */
+import io.github.mattserra06.ai.toolresult.SearchableToolResultStore.Match;
+import io.github.mattserra06.ai.toolresult.SearchableToolResultStore.SearchRequest;
+
+/**
+ * Renders literal matches from a stream or a searchable store. Both paths apply the same
+ * token budget and resume before the first omitted grep match. A read with a query
+ * returns a page starting at the first match.
+ */
 final class ToolResultSearch {
 
 	private static final int MAX_MATCHES = 20;
@@ -29,7 +37,8 @@ final class ToolResultSearch {
 		int end = scanner.endAfter(this.maxScanChars);
 		var matches = new ArrayList<Match>();
 		var positions = new LinkedHashMap<Integer, Long>();
-		while (matches.size() < MAX_MATCHES && scanner.find(query, end)) {
+		var literal = new ToolResultScanner.Literal(query);
+		while (matches.size() < MAX_MATCHES && scanner.find(literal, end)) {
 			positions.put(scanner.offset(), scanner.byteOffset());
 			matches.add(new Match(scanner.offset(), scanner.peek(SNIPPET_LENGTH)));
 			scanner.advance(query.length());
@@ -38,6 +47,57 @@ final class ToolResultSearch {
 		if (next != null) {
 			positions.put(next, scanner.byteOffset());
 		}
+		return fit(matches, next, positions);
+	}
+
+	Optional<Page> search(SearchableToolResultStore store, ToolResultKey key, String query, int offset, int length,
+			boolean grep) {
+		int excerpt = grep ? SNIPPET_LENGTH : (int) Math.min(Integer.MAX_VALUE, 4L * this.pageTokens + 2);
+		var request = new SearchRequest(query, offset, length, this.maxScanChars, grep ? MAX_MATCHES : 1, excerpt);
+		return store.search(key, request).map(matches -> {
+			Integer next = continuation(request, matches);
+			if (!grep) {
+				return readFirst(matches, next);
+			}
+			var positions = new LinkedHashMap<Integer, Long>();
+			for (Match match : matches) {
+				positions.put(match.offset(), (long) match.offset());
+			}
+			if (next != null) {
+				positions.put(next, next.longValue());
+			}
+			return fit(new ArrayList<>(matches), next, positions);
+		});
+	}
+
+	// Mirror the streaming scanner. A match may extend beyond the last permitted
+	// start, and a short final suffix cannot contain another complete match.
+	private static Integer continuation(SearchRequest request, List<Match> matches) {
+		int cursor = matches.isEmpty() ? request.offset() : matches.getLast().offset() + request.query().length();
+		if (matches.size() < request.maxMatches() && cursor < request.endExclusive()) {
+			cursor = request.endExclusive();
+			if (cursor > request.resultLength() - request.query().length() + 1) {
+				return null;
+			}
+		}
+		return cursor < request.resultLength() ? cursor : null;
+	}
+
+	private Page readFirst(List<Match> matches, Integer next) {
+		if (matches.isEmpty()) {
+			if (next == null) {
+				return new Page(ToolResultText.error("No match"), Map.of(), -1);
+			}
+			String json = ToolResultText.JSON.writeValueAsString(Map.of("nextOffset", next));
+			return new Page(json, Map.of(next, next.longValue()), -1);
+		}
+		Match first = matches.getFirst();
+		var page = this.text.renderPage(first.content(), first.offset(), this.pageTokens);
+		int after = first.offset() + page.consumed();
+		return new Page(page.json(), Map.of(after, (long) after), page.tokens());
+	}
+
+	private Page fit(List<Match> matches, Integer next, Map<Integer, Long> positions) {
 		// Measure the serialized response, including escaped characters. Reduce the
 		// number of matches first, then the excerpt of a single expensive match.
 		while (true) {
@@ -72,9 +132,6 @@ final class ToolResultSearch {
 			fields.put("nextOffset", next);
 		}
 		return ToolResultText.JSON.writeValueAsString(fields);
-	}
-
-	private record Match(int offset, String content) {
 	}
 
 	record Page(String json, Map<Integer, Long> positions, int tokens) {

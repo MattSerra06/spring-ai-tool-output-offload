@@ -2,6 +2,7 @@ package io.github.mattserra06.ai.toolresult.autoconfigure;
 
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.Map;
 import java.util.UUID;
 
 import javax.sql.DataSource;
@@ -15,6 +16,7 @@ import org.springframework.ai.model.tool.ToolCallingManager;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.FilteredClassLoader;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.io.DefaultResourceLoader;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -100,8 +102,20 @@ class ToolResultStoreAutoConfigurationTests {
 	void prefersJdbcAndInitializesEmbeddedDatabase() {
 		context().withBean(DataSource.class, this::dataSource).run(ctx -> {
 			assertThat(ctx).hasSingleBean(ToolResultStore.class).hasSingleBean(JdbcToolResultStore.class);
+			assertThat(ctx.getBean(JdbcToolResultStoreProperties.class).getCleanupBatchSize())
+				.isEqualTo(JdbcToolResultStore.DEFAULT_CLEANUP_BATCH_SIZE);
 			ctx.getBean(ToolResultStore.class).deleteExpired();
 		});
+	}
+
+	@Test
+	void rejectsNonPositiveJdbcCleanupBatchSize() {
+		context().withBean(DataSource.class, this::dataSource)
+			.withPropertyValues("spring.ai.tool-result-store.jdbc.cleanup-batch-size=0")
+			.run(ctx -> {
+				assertThat(ctx).hasFailed();
+				assertThat(ctx.getStartupFailure()).hasRootCauseMessage("cleanup-batch-size must be positive");
+			});
 	}
 
 	@Test
@@ -109,22 +123,43 @@ class ToolResultStoreAutoConfigurationTests {
 		var source = dataSource();
 		var jdbc = new JdbcTemplate(source);
 		var application = context().withBean(DataSource.class, () -> source)
-			.withPropertyValues("spring.ai.tool-result-store.cleanup-interval=1d");
+			.withPropertyValues("spring.ai.tool-result-store.cleanup-interval=1d",
+					"spring.ai.tool-result-store.jdbc.cleanup-batch-size=2");
 		var schema = new DefaultResourceLoader().getResource(JdbcToolResultStore.SCHEMA);
 		new ResourceDatabasePopulator(schema).execute(source);
 		var store = new JdbcToolResultStore(source);
 		var live = ToolResultKey.of("scope", UUID.randomUUID());
 		store.save(live, "live", Instant.now().plusSeconds(600));
 		for (int restart = 0; restart < 2; restart++) {
-			store.save(ToolResultKey.of("scope", UUID.randomUUID()), "expired", Instant.EPOCH);
-			assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM AI_TOOL_RESULT", Integer.class)).isEqualTo(2);
+			for (int i = 0; i < 5; i++) {
+				store.save(ToolResultKey.of("scope", UUID.randomUUID()), "expired", Instant.EPOCH);
+			}
+			assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM AI_TOOL_RESULT", Integer.class)).isEqualTo(6);
 			application.run(ctx -> {
 				assertThat(ctx).hasNotFailed();
+				assertThat(ctx.getBean(JdbcToolResultStoreProperties.class).getCleanupBatchSize()).isEqualTo(2);
 				await().untilAsserted(
 						() -> assertThat(jdbc.queryForList("SELECT RESULT_KEY FROM AI_TOOL_RESULT", String.class))
 							.containsExactly(live.value()));
 			});
 		}
+	}
+
+	@Test
+	void jdbcSelectionUsesTheSameEnumBindingAsTheStoreProperties() {
+		context().withBean(DataSource.class, this::dataSource)
+			.withInitializer(ctx -> ctx.getEnvironment()
+				.getPropertySources()
+				.addFirst(new MapPropertySource("raw", Map.of("spring.ai.tool-result-store.type", " file "))))
+			.run(ctx -> assertThat(ctx).hasSingleBean(FileSystemToolResultStore.class)
+				.doesNotHaveBean("toolResultSchemaInitializer"));
+		context().withBean(DataSource.class, this::dataSource)
+			.withPropertyValues("spring.ai.tool-result-store.type=invalid")
+			.run(ctx -> {
+				assertThat(ctx).hasFailed();
+				assertThat(ctx.getStartupFailure()).hasStackTraceContaining("spring.ai.tool-result-store.type")
+					.hasStackTraceContaining("invalid");
+			});
 	}
 
 	@Test

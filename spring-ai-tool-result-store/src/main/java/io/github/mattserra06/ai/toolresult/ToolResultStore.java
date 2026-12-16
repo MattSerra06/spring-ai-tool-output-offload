@@ -8,20 +8,43 @@ import java.util.Arrays;
 import java.util.Optional;
 
 /**
- * Stores the original text sent by a tool. Expired entries must be invisible even before
- * cleanup.
+ * Strategy for storing the original text of a tool result under a scoped key.
+ * <p>
+ * Implementations must support concurrent access and treat expired results as missing
+ * even before {@link #deleteExpired()} runs. Reads do not extend the lifetime of a
+ * result.
+ * <p>
+ * The default range and stream operations load the entire result via
+ * {@link #find(ToolResultKey)}. Override both for efficient access to large results.
+ *
+ * @see ToolResultKey#of(String, java.util.UUID)
+ * @see FileSystemToolResultStore
  */
 public interface ToolResultStore {
 
+	/**
+	 * Save a new result. Use a fresh key for each result since readers may reuse byte
+	 * positions across calls.
+	 * @param key the scoped storage key
+	 * @param content the complete tool output
+	 * @param expiresAt the instant from which the result is unavailable
+	 */
 	void save(ToolResultKey key, String content, Instant expiresAt);
 
+	/**
+	 * Look up the complete result.
+	 * @param key the scoped storage key
+	 * @return the original text, or an empty optional if missing or expired
+	 */
 	Optional<String> find(ToolResultKey key);
 
 	/**
-	 * Open the raw UTF-8 bytes starting at a zero-based byte offset. The caller must
-	 * close the stream. At or beyond EOF return a present empty stream. Return an empty
-	 * Optional only for a missing or expired result. Override this for bounded-memory
-	 * scans, as the default implementation loads the entire result once.
+	 * Open a stream over the UTF-8 result. The caller must close the stream.
+	 * @param key the scoped storage key
+	 * @param byteOffset the zero-based byte position in the result
+	 * @return a stream positioned at the requested offset or EOF if beyond the end, or an
+	 * empty optional if the result is missing or expired
+	 * @throws IllegalArgumentException if the offset is outside the supported range
 	 */
 	default Optional<InputStream> openStream(ToolResultKey key, long byteOffset) {
 		checkRange(byteOffset, 0);
@@ -33,10 +56,13 @@ public interface ToolResultStore {
 	}
 
 	/**
-	 * Read exactly length bytes or all remaining bytes if fewer are available. At or
-	 * beyond EOF return a present empty array. Offset is zero-based in UTF-8.
-	 * Implementations can override this to avoid loading the entire result for each page.
-	 * Return an empty Optional only for a missing or expired result.
+	 * Read a range of raw UTF-8 bytes. A range may split a multi-byte character.
+	 * @param key the scoped storage key
+	 * @param offset the zero-based byte position in the result
+	 * @param length the number of bytes to read
+	 * @return the requested bytes up to EOF (an empty array at or beyond EOF), or an
+	 * empty optional if the result is missing or expired
+	 * @throws IllegalArgumentException if the range is invalid
 	 */
 	default Optional<byte[]> read(ToolResultKey key, long offset, int length) {
 		checkRange(offset, length);
@@ -47,12 +73,23 @@ public interface ToolResultStore {
 		});
 	}
 
+	/**
+	 * Validate a byte range, allowing room for an eight-byte expiry header.
+	 * @param offset the zero-based byte position
+	 * @param length the number of bytes to read, or zero to validate only the offset
+	 * @throws IllegalArgumentException if either argument is negative or the offset
+	 * exceeds {@code Long.MAX_VALUE - Long.BYTES}
+	 */
 	static void checkRange(long offset, int length) {
 		if (offset < 0 || offset > Long.MAX_VALUE - Long.BYTES || length < 0) {
 			throw new IllegalArgumentException("Invalid tool result range");
 		}
 	}
 
+	/**
+	 * Reclaim storage for expired results. Schedule this operation when managing the
+	 * store outside Spring Boot auto-configuration.
+	 */
 	void deleteExpired();
 
 }

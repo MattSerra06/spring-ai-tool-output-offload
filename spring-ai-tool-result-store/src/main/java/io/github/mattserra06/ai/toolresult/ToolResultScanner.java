@@ -12,9 +12,6 @@ final class ToolResultScanner {
 
 	static final int CHECKPOINT_INTERVAL = 64 * 1024;
 
-	// Bound the cost of repeated prefixes on the JDK's literal search path.
-	private static final int SHORT_QUERY_LIMIT = 32;
-
 	private final Reader source;
 
 	private final BiConsumer<Integer, Long> checkpoint;
@@ -77,28 +74,21 @@ final class ToolResultScanner {
 		return (int) Math.min(Integer.MAX_VALUE, (long) this.offset + scanChars);
 	}
 
-	// Keep query.length() - 1 units across chunks to cover boundary matches.
 	boolean find(String query, int endExclusive) throws IOException {
-		int[] prefix = null;
+		return find(new Literal(query), endExclusive);
+	}
+
+	// Keep query.length() - 1 units across chunks to cover boundary matches.
+	boolean find(Literal literal, int endExclusive) throws IOException {
+		int length = literal.query.length();
 		while (this.offset < endExclusive) {
-			fill(query.length() + 1);
-			if (available() < query.length()) {
+			fill(length);
+			if (available() < length) {
 				advance(available());
 				return false;
 			}
-			int candidates = available() - query.length() + 1;
-			int count = Math.min(endExclusive - this.offset, candidates);
-			int match;
-			// indexOf scans the whole buffer. Respect a scan limit inside it.
-			if (query.length() <= SHORT_QUERY_LIMIT && count == candidates) {
-				match = this.window.indexOf(query, this.start);
-			}
-			else {
-				if (prefix == null) {
-					prefix = prefixLengths(query);
-				}
-				match = indexOf(query, prefix, count);
-			}
+			int count = Math.min(endExclusive - this.offset, available() - length + 1);
+			int match = literal.indexOf(this.window, this.start, count);
 			if (match >= 0) {
 				advance(match - this.start);
 				return true;
@@ -113,37 +103,6 @@ final class ToolResultScanner {
 			advance(count);
 		}
 		return false;
-	}
-
-	// Knuth-Morris-Pratt avoids comparing long repeated prefixes at every position
-	// when both the query and the result contain runs of the same character.
-	private static int[] prefixLengths(String query) {
-		int[] prefix = new int[query.length()];
-		int matched = 0;
-		for (int i = 1; i < query.length(); i++) {
-			matched = extendMatch(query, prefix, matched, query.charAt(i));
-			prefix[i] = matched;
-		}
-		return prefix;
-	}
-
-	private int indexOf(String query, int[] prefix, int count) {
-		int end = this.start + count + query.length() - 1;
-		int matched = 0;
-		for (int i = this.start; i < end; i++) {
-			matched = extendMatch(query, prefix, matched, this.window.charAt(i));
-			if (matched == query.length()) {
-				return i + 1 - matched;
-			}
-		}
-		return -1;
-	}
-
-	private static int extendMatch(String query, int[] prefix, int matched, char ch) {
-		while (matched > 0 && query.charAt(matched) != ch) {
-			matched = prefix[matched - 1];
-		}
-		return query.charAt(matched) == ch ? matched + 1 : matched;
 	}
 
 	String peek(int length) throws IOException {
@@ -204,6 +163,73 @@ final class ToolResultScanner {
 			}
 			this.window.append(this.buffer, 0, count);
 		}
+	}
+
+	// Grep reuses a literal for up to twenty matches on one page.
+	static final class Literal {
+
+		// A short suffix is cheap to check even if every candidate shares
+		// a long prefix with the query.
+		private static final int SUFFIX_LENGTH = 8;
+
+		private static final int SHORT_QUERY_LIMIT = 32;
+
+		private final String query;
+
+		private final String suffix;
+
+		private int[] prefix;
+
+		Literal(String query) {
+			this.query = query;
+			this.suffix = query.substring(Math.max(0, query.length() - SUFFIX_LENGTH));
+		}
+
+		private int indexOf(StringBuilder window, int start, int count) {
+			int end = start + count + this.query.length() - 1;
+			// StringBuilder.indexOf scans to the end of the buffer. Use it only
+			// when all candidates fit inside the scan limit.
+			if (end == window.length()) {
+				int skip = this.query.length() - this.suffix.length();
+				if (skip > 0) {
+					// No full match can precede the first matching suffix.
+					start = window.indexOf(this.suffix, start + skip) - skip;
+					if (start < 0) {
+						return -1;
+					}
+				}
+				if (this.query.length() <= SHORT_QUERY_LIMIT) {
+					return window.indexOf(this.query, start);
+				}
+			}
+			return indexOfKmp(window, start, end);
+		}
+
+		// Build the Knuth-Morris-Pratt table only if a window needs it.
+		private int indexOfKmp(StringBuilder window, int start, int end) {
+			if (this.prefix == null) {
+				this.prefix = new int[this.query.length()];
+				for (int i = 1; i < this.query.length(); i++) {
+					this.prefix[i] = extendMatch(this.prefix[i - 1], this.query.charAt(i));
+				}
+			}
+			int matched = 0;
+			for (int i = start; i < end; i++) {
+				matched = extendMatch(matched, window.charAt(i));
+				if (matched == this.query.length()) {
+					return i + 1 - matched;
+				}
+			}
+			return -1;
+		}
+
+		private int extendMatch(int matched, char ch) {
+			while (matched > 0 && this.query.charAt(matched) != ch) {
+				matched = this.prefix[matched - 1];
+			}
+			return this.query.charAt(matched) == ch ? matched + 1 : matched;
+		}
+
 	}
 
 }

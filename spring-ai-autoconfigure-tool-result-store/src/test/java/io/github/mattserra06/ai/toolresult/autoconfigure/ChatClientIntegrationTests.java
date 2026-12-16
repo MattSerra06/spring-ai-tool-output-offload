@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.modelcontextprotocol.client.McpSyncClient;
 import io.modelcontextprotocol.spec.McpSchema;
 import org.junit.jupiter.api.Test;
@@ -12,6 +13,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import reactor.core.publisher.Flux;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -27,6 +29,8 @@ import org.springframework.ai.chat.prompt.ChatOptions;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.mcp.SyncMcpToolCallback;
 import org.springframework.ai.model.chat.client.autoconfigure.ChatClientAutoConfiguration;
+import org.springframework.ai.model.tool.ToolCallDecisions;
+import org.springframework.ai.model.tool.ToolCallLimitExceededException;
 import org.springframework.ai.model.tool.ToolCallingChatOptions;
 import org.springframework.ai.model.tool.autoconfigure.ToolCallingAutoConfiguration;
 import org.springframework.ai.tool.ToolCallback;
@@ -37,12 +41,15 @@ import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
 import io.github.mattserra06.ai.toolresult.ToolResultScopeResolver;
+import io.github.mattserra06.ai.toolresult.ToolResultStore;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -140,6 +147,36 @@ class ChatClientIntegrationTests {
 		});
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "read_tool_result,read", "grep_tool_result,grep" })
+	void recordsStorageAndRetrievalWithOnlyFixedOperationTags(String tool, String operation) {
+		context(new RetrievalModel(tool)).withBean(SimpleMeterRegistry.class, SimpleMeterRegistry::new)
+			.withBean(ToolResultScopeResolver.class, () -> request -> "shared")
+			.withPropertyValues("spring.ai.tool-result-store.max-result-tokens=600")
+			.run(ctx -> {
+				var client = ctx.getBean(ChatClient.Builder.class).build();
+				var preview = JSON.readTree(request(client, "store", "alice"));
+				assertThat(request(client, preview.get("ref").asString(), "alice")).contains("needle");
+				var registry = ctx.getBean(SimpleMeterRegistry.class);
+				assertThat(registry.get("spring.ai.tool.result.duration").tag("operation", "save").timer().count())
+					.isOne();
+				assertThat(registry.get("spring.ai.tool.result.duration").tag("operation", operation).timer().count())
+					.isOne();
+				assertThat(registry.get("spring.ai.tool.result.stored.chars").summary().totalAmount())
+					.isGreaterThan(BIG.length());
+				assertThat(registry.get("spring.ai.tool.result.reduced.tokens").summary().totalAmount())
+					.isGreaterThan(0);
+				registry.getMeters()
+					.stream()
+					.map(meter -> meter.getId())
+					.filter(id -> id.getName().startsWith("spring.ai.tool.result."))
+					.forEach(id -> assertThat(id.getTags()).allSatisfy(tag -> {
+						assertThat(tag.getKey()).isEqualTo("operation");
+						assertThat(tag.getValue()).isIn("save", "read", "grep", "retrieve");
+					}));
+			});
+	}
+
 	@Test
 	void configuredSearchLimitReturnsAContinuationBeforeTheFirstMatch() {
 		context(new RetrievalModel("grep_tool_result"))
@@ -201,11 +238,7 @@ class ChatClientIntegrationTests {
 			.withPropertyValues("spring.ai.tool-result-store.directory=" + this.directory);
 	}
 
-	@ParameterizedTest
-	@CsvSource({ "false,normal", "true,normal", "false,direct", "true,direct", "false,mixed", "true,mixed" })
-	void runsTheRealToolLoop(boolean streaming, String mode) {
-		var model = new ScriptedModel(mode);
-		var mcp = mock(McpSyncClient.class);
+	private ToolCallbackProvider remoteTools(McpSyncClient mcp) {
 		when(mcp.callTool(any(McpSchema.CallToolRequest.class)))
 			.thenReturn(McpSchema.CallToolResult.builder().addTextContent(BIG + "needle" + BIG).build());
 		var callback = SyncMcpToolCallback.builder()
@@ -213,13 +246,68 @@ class ChatClientIntegrationTests {
 			.prefixedToolName("remote")
 			.tool(McpSchema.Tool.builder("remote", Map.of("type", "object")).description("test").build())
 			.build();
+		return ToolCallbackProvider.from(callback);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void confirmationPausesTheWholeBatchBeforeExecutionOrStorage(boolean streaming) {
+		var local = spy(new LocalTools());
+		var mcp = mock(McpSyncClient.class);
+		var store = mock(ToolResultStore.class);
+		context(new ScriptedModel("normal")).withBean(ToolResultStore.class, () -> store)
+			.withPropertyValues("spring.ai.tools.confirmation.tools=remote")
+			.run(ctx -> {
+				var request = ctx.getBean(ChatClient.Builder.class)
+					.build()
+					.prompt("test")
+					.tools(local, remoteTools(mcp));
+				var response = streaming ? request.stream().chatResponse().blockLast() : request.call().chatResponse();
+				assertThat(ToolCallDecisions.awaitingDecision(response)).containsExactly("id-remote");
+				verify(local, never()).local();
+				verify(mcp, never()).callTool(any(McpSchema.CallToolRequest.class));
+				verify(store, never()).save(any(), any(), any());
+			});
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void retrievalCountsTowardsTheSpringAiCallLimit(boolean streaming) {
+		var model = new ScriptedModel("normal");
+		var store = mock(ToolResultStore.class);
+		context(model).withBean(ToolResultStore.class, () -> store)
+			.withPropertyValues("spring.ai.tool-result-store.max-result-tokens=600",
+					"spring.ai.tools.limits.max-total-tool-calls=2")
+			.run(ctx -> {
+				var request = ctx.getBean(ChatClient.Builder.class)
+					.build()
+					.prompt("test")
+					.tools(new LocalTools(), remoteTools(mock(McpSyncClient.class)));
+				var response = streaming ? request.stream().chatResponse().blockLast() : request.call().chatResponse();
+				assertThat(response.getResult().getMetadata().getFinishReason())
+					.isEqualTo(ToolCallLimitExceededException.FINISH_REASON);
+				assertThat(model.calls).isEqualTo(2);
+				verify(store, never()).openStream(any(), anyLong());
+			});
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false,normal", "true,normal", "false,direct", "true,direct", "false,mixed", "true,mixed" })
+	void runsTheRealToolLoop(boolean streaming, String mode) {
+		var model = new ScriptedModel(mode);
+		var mcp = mock(McpSyncClient.class);
 
 		context(model)
+			.withBean(ToolResultScopeResolver.class,
+					() -> request -> (String) request.context().get("authorizedToolResultScope"))
 			.withPropertyValues("spring.ai.tool-result-store.max-result-tokens=600",
 					"spring.ai.tool-result-store.preview-tokens=160", "spring.ai.tool-result-store.page-tokens=190")
 			.run(ctx -> {
 				var client = ctx.getBean(ChatClient.Builder.class).build();
-				var request = client.prompt().user("test").tools(new LocalTools(), ToolCallbackProvider.from(callback));
+				var request = client.prompt("test")
+					.tools(new LocalTools(), remoteTools(mcp))
+					.advisors(a -> a.param("authorizedToolResultScope", "server-only"))
+					.toolContext(Map.of("traceId", "public"));
 				String answer = streaming ? request.stream().content().reduce("", String::concat).block()
 						: request.call().content();
 				if (mode.equals("direct")) {
@@ -229,7 +317,9 @@ class ChatClientIntegrationTests {
 				else {
 					assertThat(answer).isEqualTo("ok");
 					assertThat(model.calls).isEqualTo(3);
-					verify(mcp, times(1)).callTool(any(McpSchema.CallToolRequest.class));
+					var sent = ArgumentCaptor.forClass(McpSchema.CallToolRequest.class);
+					verify(mcp).callTool(sent.capture());
+					assertThat(sent.getValue().meta()).containsExactlyEntriesOf(Map.of("traceId", "public"));
 				}
 			});
 	}

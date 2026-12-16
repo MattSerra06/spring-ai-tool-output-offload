@@ -1,5 +1,7 @@
 package io.github.mattserra06.ai.toolresult;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -16,6 +18,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.ai.tokenizer.JTokkitTokenCountEstimator;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class ReadToolResultCallbackTests {
 
@@ -54,6 +58,33 @@ class ReadToolResultCallbackTests {
 		assertThat(reader.estimatePage(page, counter).tokens()).isEqualTo(page.length());
 		assertThat(reader.estimatePage(matches + " ", counter).tokens()).isEqualTo(matches.length() + 1);
 		assertThat(calls.get()).isEqualTo(4);
+	}
+
+	@Test
+	void boundsArgumentsBeforeParsingForBothTools() {
+		var reader = reader("hello");
+		var grep = new GrepToolResultCallback(reader);
+		String args = ToolResultText.JSON.writeValueAsString(Map.of("ref", this.reference, "query", "hello"));
+		String atLimit = args + " ".repeat(65536 - args.length());
+		assertThat(reader.call(atLimit)).contains("hello");
+		assertThat(grep.call(atLimit)).contains("hello");
+		String error = ToolResultText.error("Tool arguments exceed 65536 UTF-16 units");
+		assertThat(reader.call(atLimit + " ")).isEqualTo(error);
+		assertThat(grep.call(atLimit + "{")).isEqualTo(error);
+	}
+
+	@Test
+	void reportsStorageFailureDuringJsonSelectionForBothTools() throws IOException {
+		var store = mock(ToolResultStore.class);
+		var reader = new ReadToolResultCallback("scope", store, TEXT, 128);
+		var stream = InputStream.nullInputStream();
+		stream.close();
+		when(store.openStream(reader.key(this.reference), 0)).thenReturn(Optional.of(stream));
+		String args = ToolResultText.JSON
+			.writeValueAsString(Map.of("ref", this.reference, "pointer", "/value", "query", "hello"));
+		String error = ToolResultText.error("Tool result storage unavailable");
+		assertThat(reader.call(args)).isEqualTo(error);
+		assertThat(new GrepToolResultCallback(reader).call(args)).isEqualTo(error);
 	}
 
 	@Test

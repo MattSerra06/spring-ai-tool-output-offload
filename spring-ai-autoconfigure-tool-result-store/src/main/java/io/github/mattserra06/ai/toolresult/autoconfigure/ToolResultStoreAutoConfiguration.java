@@ -1,9 +1,12 @@
 package io.github.mattserra06.ai.toolresult.autoconfigure;
 
 import java.nio.file.Path;
+import java.time.Clock;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+
+import io.micrometer.core.instrument.MeterRegistry;
 
 import org.apache.commons.logging.LogFactory;
 import org.springframework.ai.chat.client.advisor.ToolCallingAdvisor;
@@ -39,6 +42,10 @@ import io.github.mattserra06.ai.toolresult.ToolResultStore;
 @EnableConfigurationProperties({ ToolResultStoreProperties.class, ChatClientBuilderProperties.class })
 public class ToolResultStoreAutoConfiguration {
 
+	/** Create the auto-configuration used by Spring Boot. */
+	public ToolResultStoreAutoConfiguration() {
+	}
+
 	@Bean
 	@ConditionalOnMissingBean(ToolResultStore.class)
 	FileSystemToolResultStore fileSystemToolResultStore(ToolResultStoreProperties properties) {
@@ -52,9 +59,9 @@ public class ToolResultStoreAutoConfiguration {
 	@Bean
 	@ConditionalOnMissingBean
 	ToolResultProcessor toolResultProcessor(ToolResultStore store, ObjectProvider<TokenCountEstimator> estimator,
-			ToolResultStoreProperties properties) {
+			ToolResultStoreProperties properties, ObjectProvider<MeterRegistry> registries) {
 		return new ToolResultProcessor(store, estimator.getIfAvailable(JTokkitTokenCountEstimator::new),
-				properties.limits());
+				properties.limits(), Clock.systemUTC(), registries.getIfUnique());
 	}
 
 	@Bean

@@ -8,6 +8,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnSingleCandidate;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.jdbc.init.PropertiesBasedDataSourceScriptDatabaseInitializer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Condition;
@@ -35,12 +36,17 @@ import io.github.mattserra06.ai.toolresult.jdbc.JdbcToolResultStore;
 @EnableConfigurationProperties(JdbcToolResultStoreProperties.class)
 public class JdbcToolResultStoreAutoConfiguration {
 
+	/** Create the auto-configuration used by Spring Boot. */
+	public JdbcToolResultStoreAutoConfiguration() {
+	}
+
 	static class JdbcSelected implements Condition {
 
 		@Override
 		public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
-			return !"file"
-				.equalsIgnoreCase(context.getEnvironment().getProperty(ToolResultStoreProperties.PREFIX + ".type"));
+			return Binder.get(context.getEnvironment())
+				.bind(ToolResultStoreProperties.PREFIX + ".type", ToolResultStoreProperties.Type.class)
+				.orElse(ToolResultStoreProperties.Type.AUTO) != ToolResultStoreProperties.Type.FILE;
 		}
 
 	}
@@ -67,9 +73,9 @@ public class JdbcToolResultStoreAutoConfiguration {
 	}
 
 	@Bean
-	JdbcToolResultStore jdbcToolResultStore(DataSource dataSource,
+	JdbcToolResultStore jdbcToolResultStore(DataSource dataSource, JdbcToolResultStoreProperties properties,
 			PropertiesBasedDataSourceScriptDatabaseInitializer<JdbcToolResultStoreProperties> initializer) {
-		return new JdbcToolResultStore(dataSource);
+		return new JdbcToolResultStore(dataSource, properties.getCleanupBatchSize(), properties.isNativeSearch());
 	}
 
 }

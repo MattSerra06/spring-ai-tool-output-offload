@@ -6,6 +6,9 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import org.jspecify.annotations.Nullable;
+
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
@@ -19,8 +22,18 @@ import org.springframework.ai.tokenizer.TokenCountEstimator;
 import org.springframework.util.Assert;
 
 /**
- * Rewrites only the newly completed batch. Earlier history can contain references from
- * previous turns.
+ * Applies per-result and batch token limits to the latest Spring AI tool response.
+ * <p>
+ * First reserve compact references for oversized results. If the batch still exceeds its
+ * budget, prioritize reducing repeatable retrieval pages before storing smaller action
+ * results. Only a feasible plan may write to the store. The remaining budget is shared
+ * among previews, leaving earlier history unchanged.
+ * <p>
+ * Reuse one processor across requests. The advisor creates a separate reader and access
+ * scope for each request.
+ *
+ * @see ToolResultAdvisor#builder(ToolResultProcessor)
+ * @see ToolResultLimits
  */
 public final class ToolResultProcessor {
 
@@ -34,12 +47,41 @@ public final class ToolResultProcessor {
 
 	private final Clock clock;
 
+	private final @Nullable ToolResultMetrics metrics;
+
+	/**
+	 * Create a processor using the system UTC clock.
+	 * @param store storage shared by requests
+	 * @param estimator token estimator for model-visible text
+	 * @param limits budgets and retention policy
+	 */
 	public ToolResultProcessor(ToolResultStore store, TokenCountEstimator estimator, ToolResultLimits limits) {
 		this(store, estimator, limits, Clock.systemUTC());
 	}
 
+	/**
+	 * Create a processor with an explicit clock for result expiration.
+	 * @param store storage shared by requests
+	 * @param estimator token estimator for model-visible text
+	 * @param limits budgets and retention policy
+	 * @param clock clock used to compute expiry timestamps
+	 */
 	public ToolResultProcessor(ToolResultStore store, TokenCountEstimator estimator, ToolResultLimits limits,
 			Clock clock) {
+		this(store, estimator, limits, clock, null);
+	}
+
+	/**
+	 * Create a processor with optional Micrometer instrumentation. Metrics exclude tool
+	 * names, references, scopes, queries and content.
+	 * @param store storage shared by requests
+	 * @param estimator token estimator for model-visible text
+	 * @param limits budgets and retention policy
+	 * @param clock clock used to compute expiry timestamps
+	 * @param registry meter registry, or {@code null} to disable recording
+	 */
+	public ToolResultProcessor(ToolResultStore store, TokenCountEstimator estimator, ToolResultLimits limits,
+			Clock clock, @Nullable MeterRegistry registry) {
 		Assert.notNull(store, "A ToolResultStore is required");
 		Assert.notNull(estimator, "A TokenCountEstimator is required");
 		Assert.notNull(limits, "ToolResultLimits are required");
@@ -48,11 +90,12 @@ public final class ToolResultProcessor {
 		this.text = new ToolResultText(estimator);
 		this.limits = limits;
 		this.clock = clock;
+		this.metrics = ToolResultMetrics.create(registry);
 	}
 
 	ReadToolResultCallback reader(String scope) {
 		return new ReadToolResultCallback(scope, this.store, this.text, this.limits.pageTokens(),
-				this.limits.maxScanChars());
+				this.limits.maxScanChars(), this.metrics);
 	}
 
 	GrepToolResultCallback grep(ReadToolResultCallback reader) {
@@ -76,6 +119,36 @@ public final class ToolResultProcessor {
 			return result;
 		}
 		var parts = batch.getParts();
+		var measured = measureBatch(parts, reader);
+		long total = measured.tokens();
+		if (measured.required().isEmpty() && !measured.oversizedPage() && total <= this.limits.maxBatchTokens()) {
+			return result;
+		}
+
+		// Make room for mandatory references first. Reduce repeatable pages before
+		// risking the loss of an action result if storage fails.
+		var updated = new ArrayList<>(parts);
+		var replacements = new ArrayList<Replacement>();
+		total = reserveReferences(measured.required(), replacements, total);
+		total = reducePages(measured.pages(), updated, total);
+		if (total > this.limits.maxBatchTokens()) {
+			total = reserveReferences(measured.optional(), replacements, total);
+		}
+		if (total > this.limits.maxBatchTokens()) {
+			throw new IllegalStateException("Tool batch exceeds max-batch-tokens even after reduction. "
+					+ "Tools have already run. Increase the budget or reduce parallel calls.");
+		}
+		int spare = storeResults(reader, replacements, (int) (this.limits.maxBatchTokens() - total));
+		applyPreviews(replacements, updated, spare);
+		var messages = new ArrayList<>(history);
+		messages.set(messages.size() - 1,
+				ToolResponseMessage.builder().parts(updated).metadata(batch.getMetadata()).build());
+		return ToolExecutionResult.builder().conversationHistory(messages).returnDirect(false).build();
+	}
+
+	// Only single text parts participate in budgeting. Keep their original indexes
+	// so that prioritizing larger results never changes the order seen by the model.
+	private MeasuredBatch measureBatch(List<MessagePart> parts, ReadToolResultCallback reader) {
 		var required = new ArrayList<Candidate>();
 		var candidates = new ArrayList<Candidate>();
 		var pages = new ArrayList<Candidate>();
@@ -104,33 +177,12 @@ public final class ToolResultProcessor {
 				}
 			}
 		}
-		if (required.isEmpty() && !oversizedPage && total <= this.limits.maxBatchTokens()) {
-			return result;
-		}
-		var updated = new ArrayList<>(parts);
-		var replacements = new ArrayList<Replacement>();
-		// Once mandatory references are accounted for, retry repeatable reads before
-		// risking the loss of an action result if storage fails.
-		total = reduceResults(required, reader, replacements, total);
-		total = reducePages(pages, updated, total);
-		if (total > this.limits.maxBatchTokens()) {
-			total = reduceResults(candidates, reader, replacements, total);
-		}
-		if (total > this.limits.maxBatchTokens()) {
-			throw new IllegalStateException("Tool batch exceeds max-batch-tokens even after reduction. "
-					+ "Tools have already run. Increase the budget or reduce parallel calls.");
-		}
-		applyPreviews(replacements, updated, (int) (this.limits.maxBatchTokens() - total));
-		var messages = new ArrayList<>(history);
-		messages.set(messages.size() - 1,
-				ToolResponseMessage.builder().parts(updated).metadata(batch.getMetadata()).build());
-		return ToolExecutionResult.builder().conversationHistory(messages).returnDirect(false).build();
+		return new MeasuredBatch(total, oversizedPage, required, candidates, pages);
 	}
 
 	// Reserve the smallest useful response first. A full preview can be larger
 	// than a result that only needs replacing because of the batch limit.
-	private long reduceResults(List<Candidate> candidates, ReadToolResultCallback reader,
-			List<Replacement> replacements, long total) {
+	private long reserveReferences(List<Candidate> candidates, List<Replacement> replacements, long total) {
 		candidates.sort(Comparator.comparingInt(Candidate::tokens).reversed());
 		for (Candidate item : candidates) {
 			if (item.tokens() <= this.limits.maxResultTokens() && total <= this.limits.maxBatchTokens()) {
@@ -144,24 +196,62 @@ public final class ToolResultProcessor {
 				}
 				continue;
 			}
-			try {
-				this.store.save(reader.key(ref), item.value().text(),
-						this.clock.instant().plus(this.limits.timeToLive()));
-			}
-			catch (RuntimeException ex) {
-				logger.warn("Tool result storage unavailable (" + ex.getClass().getSimpleName()
-						+ "); returning a bounded preview");
-				ref = null;
-				compact = this.text.measure(ToolResultText.UNAVAILABLE);
-				if (compact.tokens() > this.limits.previewTokens()) {
-					throw new IllegalStateException(
-							"Tool failure notice exceeds preview-tokens. Tools have already run.");
-				}
-			}
 			replacements.add(new Replacement(item, ref, compact));
 			total += compact.tokens() - item.tokens();
 		}
 		return total;
+	}
+
+	// Defer writes until the entire batch can fit. A failed write must never expose
+	// a reference to content that was not saved.
+	private int storeResults(ReadToolResultCallback reader, List<Replacement> replacements, int spare) {
+		var iterator = replacements.listIterator();
+		while (iterator.hasNext()) {
+			Replacement replacement = iterator.next();
+			Candidate item = replacement.item();
+			// A shorter failure notice can free enough space to keep a later result.
+			int extra = item.tokens() - replacement.compact().tokens();
+			if (item.tokens() <= this.limits.maxResultTokens() && extra <= spare) {
+				spare -= extra;
+				iterator.remove();
+				continue;
+			}
+			String content = item.value().text();
+			var key = reader.key(replacement.ref());
+			try {
+				save(key, content);
+				reader.rememberLength(key, content.length());
+			}
+			catch (RuntimeException ex) {
+				logger.warn("Tool result storage unavailable (" + ex.getClass().getSimpleName()
+						+ "); returning a bounded preview");
+				var notice = this.text.measure(ToolResultText.UNAVAILABLE);
+				spare += replacement.compact().tokens() - notice.tokens();
+				if (notice.tokens() > this.limits.previewTokens() || spare < 0) {
+					throw new IllegalStateException(
+							"Tool failure notice exceeds the token budget. Tools have already run.");
+				}
+				iterator.set(new Replacement(item, null, notice));
+			}
+		}
+		return spare;
+	}
+
+	private void save(ToolResultKey key, String content) {
+		var expiresAt = this.clock.instant().plus(this.limits.timeToLive());
+		if (this.metrics == null) {
+			this.store.save(key, content, expiresAt);
+			return;
+		}
+		long start = System.nanoTime();
+		boolean saved = false;
+		try {
+			this.store.save(key, content, expiresAt);
+			saved = true;
+		}
+		finally {
+			this.metrics.recordSave(start, content.length(), saved);
+		}
 	}
 
 	// Never store pages from the reader or search tool.
@@ -194,13 +284,21 @@ public final class ToolResultProcessor {
 			int budget = Math.min(this.limits.previewTokens(), replacement.compact().tokens() + spare / remaining);
 			var preview = this.text.preview(item.value().text(), item.estimate(), replacement.ref(),
 					Math.min(budget, item.tokens() - 1), replacement.compact());
+			if (this.metrics != null && replacement.ref() != null) {
+				// Reuse the windowed estimate even when only a prefix was counted.
+				this.metrics.recordReduction(item.tokens() - preview.tokens());
+			}
 			parts.set(item.index(), item.replace(preview.value()));
 			spare -= preview.tokens() - replacement.compact().tokens();
 			remaining--;
 		}
 	}
 
-	private record Replacement(Candidate item, UUID ref, ToolResultText.Measured compact) {
+	private record MeasuredBatch(long tokens, boolean oversizedPage, List<Candidate> required, List<Candidate> optional,
+			List<Candidate> pages) {
+	}
+
+	private record Replacement(Candidate item, @Nullable UUID ref, ToolResultText.Measured compact) {
 	}
 
 	private record Candidate(int index, ToolResultPart part, TextPart value, ToolResultTokenCounter.Estimate estimate) {
