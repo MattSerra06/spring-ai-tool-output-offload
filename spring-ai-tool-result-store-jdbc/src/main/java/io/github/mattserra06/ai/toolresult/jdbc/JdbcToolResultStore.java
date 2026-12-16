@@ -30,7 +30,9 @@ public final class JdbcToolResultStore implements ToolResultStore {
 
 	public static final String SCHEMA = "classpath:io/github/mattserra06/ai/toolresult/jdbc/schema.sql";
 
-	private static final int CHUNK_SIZE = 64 * 1024;
+	private static final int INITIAL_CHUNK_SIZE = 64 * 1024;
+
+	private static final int SCAN_CHUNK_SIZE = 256 * 1024;
 
 	private final JdbcTemplate jdbc;
 
@@ -83,8 +85,9 @@ public final class JdbcToolResultStore implements ToolResultStore {
 	@Override
 	public Optional<InputStream> openStream(ToolResultKey key, long byteOffset) {
 		// PostgreSQL's JDBC driver materializes bytea even with getBinaryStream().
-		// Fetch bounded slices without holding a connection between reads.
-		return read(key, byteOffset, CHUNK_SIZE).map(bytes -> new ResultInputStream(key, byteOffset, bytes));
+		// Keep early matches cheap. Only longer scans fetch larger slices to reduce
+		// transaction round trips without holding a connection between reads.
+		return read(key, byteOffset, INITIAL_CHUNK_SIZE).map(bytes -> new ResultInputStream(key, byteOffset, bytes));
 	}
 
 	@Override
@@ -122,7 +125,9 @@ public final class JdbcToolResultStore implements ToolResultStore {
 
 		private final ToolResultKey key;
 
-		private long offset;
+		private long nextOffset;
+
+		private boolean mayHaveMore;
 
 		private byte[] chunk;
 
@@ -130,7 +135,8 @@ public final class JdbcToolResultStore implements ToolResultStore {
 
 		private ResultInputStream(ToolResultKey key, long offset, byte[] chunk) {
 			this.key = key;
-			this.offset = offset;
+			this.nextOffset = offset + chunk.length;
+			this.mayHaveMore = chunk.length == INITIAL_CHUNK_SIZE;
 			this.chunk = chunk;
 		}
 
@@ -158,10 +164,11 @@ public final class JdbcToolResultStore implements ToolResultStore {
 			if (this.chunk == null) {
 				throw new IOException("Stream closed");
 			}
-			if (this.position == this.chunk.length && this.chunk.length == CHUNK_SIZE) {
-				this.chunk = JdbcToolResultStore.this.read(this.key, this.offset + CHUNK_SIZE, CHUNK_SIZE)
+			if (this.position == this.chunk.length && this.mayHaveMore) {
+				this.chunk = JdbcToolResultStore.this.read(this.key, this.nextOffset, SCAN_CHUNK_SIZE)
 					.orElseThrow(() -> new IOException("Tool result expired or removed during read"));
-				this.offset += CHUNK_SIZE;
+				this.nextOffset += this.chunk.length;
+				this.mayHaveMore = this.chunk.length == SCAN_CHUNK_SIZE;
 				this.position = 0;
 			}
 			return this.position < this.chunk.length;

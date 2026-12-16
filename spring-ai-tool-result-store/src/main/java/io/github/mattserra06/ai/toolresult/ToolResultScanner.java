@@ -2,6 +2,7 @@ package io.github.mattserra06.ai.toolresult;
 
 import java.io.IOException;
 import java.io.Reader;
+import java.util.function.BiConsumer;
 
 /**
  * Scans UTF-8 results without retaining a whole line or result. Public offsets count
@@ -9,7 +10,11 @@ import java.io.Reader;
  */
 final class ToolResultScanner {
 
+	static final int CHECKPOINT_INTERVAL = 64 * 1024;
+
 	private final Reader source;
+
+	private final BiConsumer<Integer, Long> checkpoint;
 
 	private final char[] buffer = new char[16384];
 
@@ -24,7 +29,12 @@ final class ToolResultScanner {
 	private boolean exhausted;
 
 	ToolResultScanner(Reader source, int offset, long byteOffset) {
+		this(source, offset, byteOffset, null);
+	}
+
+	ToolResultScanner(Reader source, int offset, long byteOffset, BiConsumer<Integer, Long> checkpoint) {
 		this.source = source;
+		this.checkpoint = checkpoint;
 		this.offset = offset;
 		this.byteOffset = byteOffset;
 	}
@@ -133,6 +143,23 @@ final class ToolResultScanner {
 	}
 
 	void advance(int count) {
+		while (this.checkpoint != null) {
+			int step = CHECKPOINT_INTERVAL - this.offset % CHECKPOINT_INTERVAL;
+			if (step > count) {
+				break;
+			}
+			// A checkpoint must be a valid starting point for the UTF-8 decoder.
+			if (Character.isHighSurrogate(this.window.charAt(this.start + step - 1))) {
+				step++;
+			}
+			consume(step);
+			this.checkpoint.accept(this.offset, this.byteOffset);
+			count -= step;
+		}
+		consume(count);
+	}
+
+	private void consume(int count) {
 		for (int i = this.start; i < this.start + count; i++) {
 			char ch = this.window.charAt(i);
 			// Both halves of a supplementary code point contribute two bytes.

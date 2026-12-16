@@ -91,6 +91,41 @@ class ToolResultProcessorTests {
 	}
 
 	@Test
+	void reportsOnlyTheCountedPrefixAndStoresTheWholeResultWithoutDisplacingSmallResults() {
+		var store = new FileSystemToolResultStore(this.directory);
+		var processor = new ToolResultProcessor(store, ESTIMATOR, LIMITS);
+		var reader = processor.reader("scope");
+		String first = " x".repeat(ToolResultTokenCounter.WINDOW / 2);
+		String raw = first + "🚀" + first;
+		String small = " y".repeat(LIMITS.maxResultTokens());
+		var rows = texts(processor.process(prompt(reader), batch(raw, small)));
+		assertThat(rows.getLast()).isEqualTo(small);
+		assertThat(ESTIMATOR.estimate(rows.getFirst())).isLessThanOrEqualTo(LIMITS.previewTokens());
+		var preview = ToolResultText.JSON.readTree(rows.getFirst());
+		assertThat(preview.has("estimatedTokens")).isFalse();
+		assertThat(preview.get("estimatedTokensAtLeast").asInt()).isEqualTo(ESTIMATOR.estimate(first));
+		assertThat(preview.get("countedChars").asInt()).isEqualTo(first.length());
+		var ref = UUID.fromString(preview.get("ref").asString());
+		assertThat(store.find(reader.key(ref))).contains(raw);
+	}
+
+	@Test
+	void preservesLongResultsThatFitAndGivesFullEstimatesAfterTheLastWindow() {
+		String first = " x".repeat(ToolResultTokenCounter.WINDOW / 2);
+		int limit = ESTIMATOR.estimate(first) + 1;
+		var limits = new ToolResultLimits(limit, limit, 256, 256, Duration.ofMinutes(1));
+		var processor = new ToolResultProcessor(new FileSystemToolResultStore(this.directory), ESTIMATOR, limits);
+		var prompt = prompt(processor.reader("a"));
+		var exact = batch(first + " y");
+		assertThat(processor.process(prompt, exact)).isSameAs(exact);
+		assertThat(this.directory).isEmptyDirectory();
+		var preview = ToolResultText.JSON.readTree(texts(processor.process(prompt, batch(first + " y z"))).getFirst());
+		assertThat(preview.get("estimatedTokens").asInt()).isEqualTo(limit + 1);
+		assertThat(preview.has("estimatedTokensAtLeast")).isFalse();
+		assertThat(preview.has("countedChars")).isFalse();
+	}
+
+	@Test
 	void returnsARetryForExcessParallelReadsWithoutStoringThePages() {
 		var processor = processor();
 		var pages = toolResults(ReadToolResultCallback.NAME, " x".repeat(160), " a".repeat(160), " b".repeat(160),

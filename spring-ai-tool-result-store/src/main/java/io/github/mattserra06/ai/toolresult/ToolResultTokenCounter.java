@@ -18,9 +18,13 @@ final class ToolResultTokenCounter {
 	}
 
 	int count(String text) {
+		return estimate(text, Integer.MAX_VALUE).tokens();
+	}
+
+	Estimate estimate(String text, int limit) {
 		// Subclasses may use non-additive estimates and need the entire input.
 		if (text.length() <= WINDOW || this.estimator.getClass() != JTokkitTokenCountEstimator.class) {
-			return countSpan(text);
+			return new Estimate(countSpan(text), text.length());
 		}
 		long tokens = 0;
 		int start = 0;
@@ -30,9 +34,16 @@ final class ToolResultTokenCounter {
 				end--;
 			}
 			tokens += countSpan(text.substring(start, end));
+			// Each remaining window contributes a non-negative number of tokens.
+			if (tokens > limit) {
+				return new Estimate(Math.toIntExact(tokens), end);
+			}
 			start = end;
 		}
-		return Math.toIntExact(tokens + countSpan(text.substring(start)));
+		return new Estimate(Math.toIntExact(tokens + countSpan(text.substring(start))), text.length());
+	}
+
+	record Estimate(int tokens, int countedChars) {
 	}
 
 	private int countSpan(String text) {

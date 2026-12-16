@@ -11,7 +11,27 @@ string. Short inputs, including ordinary previews and pages, follow the original
 If a reserved token literal causes JTokkit to reject a window, the counter splits
 the offending span between `<` and `|` before retrying.
 
-## Measurements
+## Stopping once a result exceeds the limit
+
+For an ordinary tool result, the processor stops at the first complete window
+where the running estimate exceeds `max-result-tokens`. If the count equals the
+limit, counting continues. This keeps long but inexpensive results eligible for
+the original response. For example, with a limit of 4,096 tokens, the input
+`" x".repeat(100_000)` already contributes 16,384 tokens in its first 32,768
+UTF-16 units with CL100K_BASE. The processor can store the complete result
+without counting the remaining 167,232 units.
+
+When there is room for a preview, a partial count appears as
+`"estimatedTokensAtLeast": 16384, "countedChars": 32768`. The first value is a
+lower bound on the **windowed estimate**. The second gives the prefix length in
+UTF-16 units, which accounts for any adjustment at a surrogate pair. A complete
+count uses `estimatedTokens`. A compact reference can omit all three fields.
+
+The processor replaces every result with a partial count before allocating the
+remaining batch budget. It measures the complete JSON for previews, references,
+read pages and grep responses. Custom estimators still receive the full input.
+
+## Measurements for complete counts
 
 One fresh Linux JVM per case, Amazon Corretto 21.0.13.1, Serial GC, 64 MiB initial heap,
 768 MiB maximum heap, Spring AI Commons 2.1.0, JTokkit 1.1.0, CL100K_BASE.

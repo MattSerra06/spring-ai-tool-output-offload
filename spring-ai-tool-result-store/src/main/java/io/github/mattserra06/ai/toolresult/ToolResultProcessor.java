@@ -84,15 +84,19 @@ public final class ToolResultProcessor {
 		for (int i = 0; i < parts.size(); i++) {
 			if (parts.get(i) instanceof ToolResultPart part && part.content().size() == 1
 					&& part.content().getFirst() instanceof TextPart value) {
-				int tokens = this.text.count(value.text());
-				total += tokens;
-				var item = new Candidate(i, part, value, tokens);
-				if (ReadToolResultCallback.NAME.equals(part.name())
-						|| GrepToolResultCallback.NAME.equals(part.name())) {
-					oversizedPage |= tokens > this.limits.pageTokens();
+				boolean page = ReadToolResultCallback.NAME.equals(part.name())
+						|| GrepToolResultCallback.NAME.equals(part.name());
+				// A partial count always triggers replacement. Its contribution
+				// is removed before allocating the remaining batch budget.
+				var estimate = page ? reader.estimatePage(value.text(), this.text)
+						: this.text.estimate(value.text(), this.limits.maxResultTokens());
+				var item = new Candidate(i, part, value, estimate);
+				total += item.tokens();
+				if (page) {
+					oversizedPage |= item.tokens() > this.limits.pageTokens();
 					pages.add(item);
 				}
-				else if (tokens > this.limits.maxResultTokens()) {
+				else if (item.tokens() > this.limits.maxResultTokens()) {
 					required.add(item);
 				}
 				else {
@@ -188,7 +192,7 @@ public final class ToolResultProcessor {
 		for (Replacement replacement : replacements) {
 			Candidate item = replacement.item();
 			int budget = Math.min(this.limits.previewTokens(), replacement.compact().tokens() + spare / remaining);
-			var preview = this.text.preview(item.value().text(), item.tokens(), replacement.ref(),
+			var preview = this.text.preview(item.value().text(), item.estimate(), replacement.ref(),
 					Math.min(budget, item.tokens() - 1), replacement.compact());
 			parts.set(item.index(), item.replace(preview.value()));
 			spare -= preview.tokens() - replacement.compact().tokens();
@@ -199,7 +203,11 @@ public final class ToolResultProcessor {
 	private record Replacement(Candidate item, UUID ref, ToolResultText.Measured compact) {
 	}
 
-	private record Candidate(int index, ToolResultPart part, TextPart value, int tokens) {
+	private record Candidate(int index, ToolResultPart part, TextPart value, ToolResultTokenCounter.Estimate estimate) {
+
+		int tokens() {
+			return this.estimate.tokens();
+		}
 
 		MessagePart replace(String text) {
 			var replacement = new TextPart(text, this.value.payload(), this.value.attributes());

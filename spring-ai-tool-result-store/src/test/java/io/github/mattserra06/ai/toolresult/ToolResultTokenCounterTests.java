@@ -19,6 +19,16 @@ class ToolResultTokenCounterTests {
 	}
 
 	@Test
+	void stopsAtTheFirstUnicodeSafeWindowBoundaryStrictlyOverTheLimit() {
+		String first = " x".repeat(ToolResultTokenCounter.WINDOW / 2);
+		String second = " y".repeat(ToolResultTokenCounter.WINDOW / 2 - 1) + "a";
+		String input = first + second + "🚀tail";
+		var estimate = this.text.estimate(input, ESTIMATOR.estimate(first));
+		assertThat(estimate.countedChars()).isEqualTo(first.length() + second.length());
+		assertThat(estimate.tokens()).isEqualTo(ESTIMATOR.estimate(first) + ESTIMATOR.estimate(second));
+	}
+
+	@Test
 	void handlesReservedLiteralsInLaterWindows() {
 		String first = "x".repeat(ToolResultTokenCounter.WINDOW);
 		String second = "🚀<|endoftext|>東京";
@@ -43,7 +53,9 @@ class ToolResultTokenCounterTests {
 				return 17;
 			}
 		};
-		assertThat(new ToolResultText(estimator).count(input)).isEqualTo(17);
+		var estimate = new ToolResultText(estimator).estimate(input, 10);
+		assertThat(estimate.tokens()).isEqualTo(17);
+		assertThat(estimate.countedChars()).isEqualTo(input.length());
 	}
 
 }

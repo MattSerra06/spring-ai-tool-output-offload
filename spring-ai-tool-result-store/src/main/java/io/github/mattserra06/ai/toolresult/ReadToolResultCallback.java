@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.Reader;
 import java.io.StringReader;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.UUID;
@@ -51,11 +52,11 @@ final class ReadToolResultCallback implements ToolCallback {
 
 	private final int maxScanChars;
 
-	// A hint for sequential reads only. A concurrent read or a new conversation
-	// can miss the hint without changing the meaning of the UTF-16 offset.
-	private volatile Cursor cursor;
+	private final ToolResultCheckpoints checkpoints = new ToolResultCheckpoints();
 
-	private volatile SearchPositions searchPositions;
+	// Spring AI normally passes the same immutable String back to the batch processor.
+	// Keep just the last measurement without extending the lifetime of the page.
+	private volatile PageMeasurement lastPage;
 
 	ReadToolResultCallback(String scope, ToolResultStore store, ToolResultText text, int pageTokens) {
 		this(scope, store, text, pageTokens, ToolResultLimits.DEFAULT_MAX_SCAN_CHARS);
@@ -124,31 +125,22 @@ final class ReadToolResultCallback implements ToolCallback {
 		return retrieve(key(ref), offset, pointer, query, grep);
 	}
 
-	private long bytePosition(ToolResultKey key, int offset) {
-		if (offset == 0) {
-			return 0;
-		}
-		Cursor previous = this.cursor;
-		if (previous != null && previous.key().equals(key) && previous.offset() == offset) {
-			return previous.byteOffset();
-		}
-		SearchPositions positions = this.searchPositions;
-		return positions != null && positions.key().equals(key) ? positions.offsets().getOrDefault(offset, -1L) : -1;
-	}
-
 	private String retrieve(ToolResultKey key, int offset, String pointer, String query, boolean grep) {
-		long position = pointer.isEmpty() ? bytePosition(key, offset) : -1;
-		if (position >= 0 && query.isEmpty()) {
-			return readPage(key, offset, position);
+		boolean raw = pointer.isEmpty();
+		var origin = raw ? this.checkpoints.floor(key, offset) : new ToolResultCheckpoints.Checkpoint(key, 0, 0);
+		if (raw && origin.offset() == offset && query.isEmpty()) {
+			return readPage(key, offset, origin.byteOffset());
 		}
-		long byteOffset = Math.max(0, position);
-		try (var stream = this.store.openStream(key, byteOffset).orElse(null)) {
+		try (var stream = this.store.openStream(key, origin.byteOffset()).orElse(null)) {
 			if (stream == null) {
 				return ToolResultText.error("Unknown or expired reference");
 			}
-			Reader source = new InputStreamReader(stream, StandardCharsets.UTF_8);
-			if (!pointer.isEmpty()) {
-				JsonNode selected = ToolResultText.JSON.reader().at(pointer).readTree(source);
+			Reader source;
+			if (raw) {
+				source = new InputStreamReader(stream, StandardCharsets.UTF_8.newDecoder());
+			}
+			else {
+				JsonNode selected = ToolResultText.JSON.reader().at(pointer).readTree(stream);
 				if (selected == null || selected.isMissingNode()) {
 					return ToolResultText.error("JSON Pointer not found");
 				}
@@ -159,22 +151,26 @@ final class ReadToolResultCallback implements ToolCallback {
 				}
 				source = new StringReader(value);
 			}
-			var scanner = new ToolResultScanner(source, position >= 0 ? offset : 0, byteOffset);
+			var scanner = new ToolResultScanner(source, origin.offset(), origin.byteOffset(),
+					raw ? (units, bytes) -> this.checkpoints.remember(key, units, bytes) : null);
 			if (!scanner.seek(offset)) {
 				return ToolResultText.error("Invalid offset");
 			}
+			if (raw && offset > origin.offset()) {
+				this.checkpoints.remember(key, offset, scanner.byteOffset());
+			}
 			if (grep) {
 				var page = new ToolResultSearch(this.text, this.pageTokens, this.maxScanChars).search(scanner, query);
-				if (pointer.isEmpty()) {
-					this.searchPositions = new SearchPositions(key, page.positions());
+				if (raw) {
+					page.positions().forEach((units, bytes) -> this.checkpoints.remember(key, units, bytes));
 				}
-				return page.json();
+				return measuredPage(page.json(), page.tokens());
 			}
 			int end = scanner.endAfter(this.maxScanChars);
 			if (!query.isEmpty() && !scanner.find(query, end)) {
 				if (scanner.hasMore()) {
-					if (pointer.isEmpty()) {
-						this.cursor = new Cursor(key, scanner.offset(), scanner.byteOffset());
+					if (raw) {
+						this.checkpoints.remember(key, scanner.offset(), scanner.byteOffset());
 					}
 					return ToolResultText.JSON.writeValueAsString(Map.of("nextOffset", scanner.offset()));
 				}
@@ -182,11 +178,11 @@ final class ReadToolResultCallback implements ToolCallback {
 			}
 			int length = (int) Math.min(Integer.MAX_VALUE, 4L * this.pageTokens + 2);
 			var page = this.text.renderPage(scanner.peek(length), scanner.offset(), this.pageTokens);
-			if (pointer.isEmpty() && page.consumed() > 0) {
+			if (raw && page.consumed() > 0) {
 				scanner.advance(page.consumed());
-				this.cursor = new Cursor(key, scanner.offset(), scanner.byteOffset());
+				this.checkpoints.remember(key, scanner.offset(), scanner.byteOffset());
 			}
-			return page.json();
+			return measuredPage(page.json(), page.tokens());
 		}
 		catch (JacksonException | IllegalArgumentException ex) {
 			return ToolResultText.error("Invalid JSON or JSON Pointer");
@@ -215,21 +211,32 @@ final class ReadToolResultCallback implements ToolCallback {
 		var page = this.text.renderPage(window, offset, this.pageTokens);
 		if (page.consumed() > 0) {
 			int consumedBytes = window.substring(0, page.consumed()).getBytes(StandardCharsets.UTF_8).length;
-			this.cursor = new Cursor(key, offset + page.consumed(), byteOffset + consumedBytes);
+			this.checkpoints.remember(key, offset + page.consumed(), byteOffset + consumedBytes);
 		}
-		return page.json();
+		return measuredPage(page.json(), page.tokens());
+	}
+
+	private String measuredPage(String json, int tokens) {
+		if (tokens >= 0) {
+			this.lastPage = new PageMeasurement(new WeakReference<>(json), tokens);
+		}
+		return json;
+	}
+
+	ToolResultTokenCounter.Estimate estimatePage(String json, ToolResultText counter) {
+		PageMeasurement page = this.lastPage;
+		if (page != null && this.text == counter && page.json().refersTo(json)) {
+			return new ToolResultTokenCounter.Estimate(page.tokens(), json.length());
+		}
+		return counter.estimate(json, Integer.MAX_VALUE);
+	}
+
+	private record PageMeasurement(WeakReference<String> json, int tokens) {
 	}
 
 	private static String unavailable(Exception ex) {
 		logger.warn("Tool result read failed (" + ex.getClass().getSimpleName() + ")");
 		return ToolResultText.error("Tool result storage unavailable");
-	}
-
-	// One grep page only. Never cache content or bypass the store's expiry check.
-	private record SearchPositions(ToolResultKey key, Map<Integer, Long> offsets) {
-	}
-
-	private record Cursor(ToolResultKey key, int offset, long byteOffset) {
 	}
 
 }

@@ -8,6 +8,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.List;
 import java.util.UUID;
 
 import javax.sql.DataSource;
@@ -19,6 +20,7 @@ import org.springframework.core.io.DefaultResourceLoader;
 import org.springframework.core.io.Resource;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.jdbc.support.JdbcTransactionManager;
@@ -31,6 +33,53 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class JdbcToolResultStoreTests {
+
+	@Test
+	void growsSlicesLazilyAndStopsAtExactChunkBoundaries() throws IOException {
+		var source = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1", "sa", "");
+		new ResourceDatabasePopulator(new DefaultResourceLoader().getResource(JdbcToolResultStore.SCHEMA))
+			.execute(source);
+		var jdbc = new JdbcTemplate(source) {
+
+			int queries;
+
+			@Override
+			public <T> List<T> query(String sql, RowMapper<T> mapper, Object... args) {
+				this.queries++;
+				return super.query(sql, mapper, args);
+			}
+
+		};
+		Instant now = Instant.parse("2026-01-01T10:00:00Z");
+		var store = new JdbcToolResultStore(jdbc, Clock.fixed(now, ZoneOffset.UTC));
+		var key = ToolResultKey.of("user/a", UUID.randomUUID());
+		int initial = 64 * 1024;
+		int scan = 256 * 1024;
+		// Start at byte 2. Split the four-byte character across the first two slices.
+		String data = "é" + "a".repeat(initial - 1) + "🚀" + "b".repeat(scan - 3) + "c".repeat(scan);
+		store.save(key, data, now.plusSeconds(5));
+		byte[] bytes = data.getBytes(StandardCharsets.UTF_8);
+		try (var stream = store.openStream(key, 2).orElseThrow()) {
+			assertThat(stream.readNBytes(initial)).isEqualTo(Arrays.copyOfRange(bytes, 2, 2 + initial));
+			assertThat(jdbc.queries).isEqualTo(1);
+			assertThat(stream.readNBytes(scan)).isEqualTo(Arrays.copyOfRange(bytes, 2 + initial, 2 + initial + scan));
+			assertThat(jdbc.queries).isEqualTo(2);
+			assertThat(stream.readNBytes(scan)).isEqualTo(Arrays.copyOfRange(bytes, 2 + initial + scan, bytes.length));
+			assertThat(jdbc.queries).isEqualTo(3);
+			assertThat(stream.read()).isEqualTo(-1);
+			assertThat(stream.read()).isEqualTo(-1);
+			assertThat(jdbc.queries).isEqualTo(4);
+		}
+		try (var stream = store.openStream(key, bytes.length - initial).orElseThrow()) {
+			assertThat(stream.readAllBytes()).hasSize(initial);
+		}
+		try (var stream = store.openStream(key, 2).orElseThrow()) {
+			assertThat(stream.readNBytes(initial + scan)).hasSize(initial + scan);
+			jdbc.update("UPDATE AI_TOOL_RESULT SET EXPIRES_AT = ? WHERE RESULT_KEY = ?", now.toEpochMilli(),
+					key.value());
+			assertThatThrownBy(stream::read).isInstanceOf(IOException.class);
+		}
+	}
 
 	@Test
 	void h2() throws IOException {
@@ -67,7 +116,7 @@ class JdbcToolResultStoreTests {
 		var store = new JdbcToolResultStore(jdbc, Clock.fixed(now, ZoneOffset.UTC));
 		UUID ref = UUID.randomUUID();
 		var key = ToolResultKey.of("user/a", ref);
-		String data = "texte\u0000\n🚀".repeat(20000);
+		String data = "texte\u0000\n🚀".repeat(60000);
 		store.save(key, data, now.plusSeconds(5));
 		assertThat(store.find(key)).contains(data);
 		byte[] bytes = data.getBytes(StandardCharsets.UTF_8);

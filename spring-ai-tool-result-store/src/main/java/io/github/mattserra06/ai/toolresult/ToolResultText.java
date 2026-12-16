@@ -6,6 +6,8 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.IntFunction;
 
+import tools.jackson.core.TokenStreamFactory;
+import tools.jackson.core.json.JsonFactory;
 import tools.jackson.databind.cfg.JsonNodeFeature;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -17,7 +19,8 @@ import org.springframework.ai.tokenizer.TokenCountEstimator;
  */
 final class ToolResultText {
 
-	static final JsonMapper JSON = JsonMapper.builder()
+	static final JsonMapper JSON = JsonMapper
+		.builder(JsonFactory.builder().disable(TokenStreamFactory.Feature.CHARSET_DETECTION).build())
 		.enable(JsonNodeFeature.USE_BIG_DECIMAL_FOR_FLOATS)
 		.disable(JsonNodeFeature.STRIP_TRAILING_BIGDECIMAL_ZEROES)
 		.build();
@@ -34,17 +37,28 @@ final class ToolResultText {
 		return this.counter.count(text);
 	}
 
+	ToolResultTokenCounter.Estimate estimate(String text, int limit) {
+		return this.counter.estimate(text, limit);
+	}
+
 	Measured measure(String value) {
 		return new Measured(value, count(value));
 	}
 
-	Measured preview(String text, int originalTokens, UUID reference, int budget, Measured compact) {
+	Measured preview(String text, ToolResultTokenCounter.Estimate estimate, UUID reference, int budget,
+			Measured compact) {
 		if (budget <= compact.tokens()) {
 			return compact;
 		}
 		Map<String, Object> fields = new LinkedHashMap<>();
 		fields.put("truncated", true);
-		fields.put("estimatedTokens", originalTokens);
+		if (estimate.countedChars() < text.length()) {
+			fields.put("estimatedTokensAtLeast", estimate.tokens());
+			fields.put("countedChars", estimate.countedChars());
+		}
+		else {
+			fields.put("estimatedTokens", estimate.tokens());
+		}
 		if (reference != null) {
 			fields.put("ref", reference.toString());
 			fields.put("read", ReadToolResultCallback.NAME);
@@ -72,11 +86,11 @@ final class ToolResultText {
 			}
 			return JSON.writeValueAsString(fields);
 		});
-		return result.map(fit -> new Page(fit.value(), boundary(text, fit.length())))
-			.orElseGet(() -> new Page(error("Token budget too small"), 0));
+		return result.map(fit -> new Page(fit.value(), boundary(text, fit.length()), fit.tokens()))
+			.orElseGet(() -> new Page(error("Token budget too small"), 0, -1));
 	}
 
-	record Page(String json, int consumed) {
+	record Page(String json, int consumed, int tokens) {
 	}
 
 	static String reference(UUID ref) {

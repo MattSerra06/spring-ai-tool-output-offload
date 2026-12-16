@@ -44,7 +44,7 @@ final class ToolResultSearch {
 			String json = render(matches, next);
 			int tokens = this.text.count(json);
 			if (tokens <= this.pageTokens) {
-				return new Page(json, Map.copyOf(positions));
+				return new Page(json, Map.copyOf(positions), tokens);
 			}
 			if (matches.size() > 1) {
 				int keep = Math.max(1, (int) ((long) matches.size() * this.pageTokens / tokens));
@@ -60,7 +60,7 @@ final class ToolResultSearch {
 				matches.set(0, new Match(match.offset(), match.content().substring(0, length)));
 			}
 			else {
-				return new Page(ToolResultText.error("Token budget too small"), Map.of());
+				return new Page(ToolResultText.error("Token budget too small"), Map.of(), -1);
 			}
 		}
 	}
@@ -77,7 +77,7 @@ final class ToolResultSearch {
 	private record Match(int offset, String content) {
 	}
 
-	record Page(String json, Map<Integer, Long> positions) {
+	record Page(String json, Map<Integer, Long> positions, int tokens) {
 	}
 
 }

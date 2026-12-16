@@ -1,5 +1,6 @@
 package io.github.mattserra06.ai.toolresult;
 
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -25,6 +26,45 @@ class ToolResultSearchTests {
 	private final ReadToolResultCallback reader = new ReadToolResultCallback("scope", this.store, TEXT, 128);
 
 	private final GrepToolResultCallback grep = new GrepToolResultCallback(this.reader);
+
+	@Test
+	void jumpsResumeFromTheNearestEarlierUnicodeBoundaryAcrossInterleavedResults() {
+		int interval = ToolResultScanner.CHECKPOINT_INTERVAL;
+		String prefix = "界".repeat(interval - 1) + "🚀";
+		String first = prefix + "é".repeat(interval) + "needle";
+		this.store.source = first;
+		assertThat(this.grep.call(input(0, "needle", ""))).contains("needle");
+		this.store.source = "x".repeat(first.length());
+		String other = ToolResultText.JSON
+			.writeValueAsString(Map.of("ref", UUID.randomUUID(), "offset", interval + 10));
+		assertThat(parse(this.reader.call(other)).get("content").asString()).startsWith("xxx");
+		assertThat(this.store.openedAt).isZero();
+
+		this.store.source = first;
+		int offset = interval + 10;
+		var page = parse(this.reader.call(input(offset, "", "")));
+		assertThat(this.store.openedAt).isEqualTo(prefix.getBytes(StandardCharsets.UTF_8).length);
+		assertThat(page.get("content").asString()).startsWith("éé");
+		assertThat(this.reader.call(input(interval, "", ""))).contains("Invalid offset");
+		assertThat(this.reader.call(input(offset, "", ""))).isEqualTo(page.toString());
+		assertThat(this.store.ranges).isOne();
+
+		this.store.source = null;
+		assertThat(this.reader.call(input(offset, "", ""))).contains("expired");
+		assertThat(this.reader.call(input(offset + 1, "", ""))).contains("expired");
+	}
+
+	@Test
+	void checkpointsAreBoundedAcrossReferencesAndSeparatedByScope() {
+		var checkpoints = new ToolResultCheckpoints();
+		var key = this.reader.key(this.ref);
+		checkpoints.remember(key, 10, 20);
+		assertThat(checkpoints.floor(ToolResultKey.of("other", this.ref), 10).offset()).isZero();
+		for (int i = 0; i < ToolResultCheckpoints.CAPACITY; i++) {
+			checkpoints.remember(this.reader.key(UUID.randomUUID()), 10, 20);
+		}
+		assertThat(checkpoints.floor(key, 10).offset()).isZero();
+	}
 
 	@Test
 	void searchAndJumpResumeWithTwoBoundedReads() {
@@ -144,6 +184,14 @@ class ToolResultSearchTests {
 		private int loads;
 
 		private int ranges;
+
+		private long openedAt;
+
+		@Override
+		public Optional<InputStream> openStream(ToolResultKey key, long byteOffset) {
+			this.openedAt = byteOffset;
+			return ToolResultStore.super.openStream(key, byteOffset);
+		}
 
 		@Override
 		public Optional<String> find(ToolResultKey key) {

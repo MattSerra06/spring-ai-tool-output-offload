@@ -7,6 +7,7 @@ import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -24,6 +25,47 @@ class ReadToolResultCallbackTests {
 
 	@TempDir
 	Path directory;
+
+	@Test
+	void reusesOnlyTheUnchangedPageFromTheSameEstimator() {
+		var calls = new AtomicInteger();
+		var counter = new ToolResultText(new JTokkitTokenCountEstimator() {
+			@Override
+			public int estimate(String value) {
+				calls.incrementAndGet();
+				return value.length();
+			}
+		});
+		var store = new FileSystemToolResultStore(this.directory);
+		var reader = new ReadToolResultCallback("scope", store, counter, 128);
+		store.save(reader.key(this.reference), "hello", Instant.now().plusSeconds(120));
+
+		var page = reader.call(input(0, ""));
+		assertThat(reader.estimatePage(page, counter).tokens()).isEqualTo(page.length());
+		assertThat(calls.get()).isOne();
+		assertThat(reader.estimatePage(page, TEXT).tokens()).isEqualTo(TEXT.count(page));
+
+		var grep = new GrepToolResultCallback(reader);
+		String matches = grep
+			.call(ToolResultText.JSON.writeValueAsString(Map.of("ref", this.reference, "query", "hello")));
+		assertThat(reader.estimatePage(matches, counter).tokens()).isEqualTo(matches.length());
+		assertThat(calls.get()).isEqualTo(2);
+		// A parallel read can have replaced the hint. A manager can also rewrite JSON.
+		assertThat(reader.estimatePage(page, counter).tokens()).isEqualTo(page.length());
+		assertThat(reader.estimatePage(matches + " ", counter).tokens()).isEqualTo(matches.length() + 1);
+		assertThat(calls.get()).isEqualTo(4);
+	}
+
+	@Test
+	void acceptsOnlyUtf8JsonAndChecksTheSuffixAfterAPointerMatch() {
+		String json = "{\"value\":\"日本🚀\"}";
+		assertThat(reader(json).call(input(0, "/value"))).contains("日本🚀");
+		assertThat(reader(json + " invalid").call(input(0, "/value"))).contains("Invalid JSON");
+		// UTF-16LE ASCII also happens to be valid UTF-8 containing NULs. Jackson must
+		// not auto-detect a different encoding for this invalid JSON document.
+		String padded = new String("{\"value\":1}".getBytes(StandardCharsets.UTF_16LE), StandardCharsets.UTF_8);
+		assertThat(reader(padded).call(input(0, "/value"))).contains("Invalid JSON");
+	}
 
 	@Test
 	void acceptsExplicitNullsFromStrictToolSchemas() {
