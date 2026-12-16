@@ -55,6 +55,15 @@ class FileSystemToolResultStoreTests {
 	}
 
 	@Test
+	void preservesSurrogatePairsAcrossWriterBuffers(@TempDir Path directory) {
+		var store = new FileSystemToolResultStore(directory);
+		var key = ToolResultKey.of("user/a", UUID.randomUUID());
+		String content = ("a".repeat(8191) + "🚀" + "界".repeat(8191)).repeat(8);
+		store.save(key, content, Instant.now().plusSeconds(60));
+		assertThat(store.find(key)).contains(content);
+	}
+
+	@Test
 	void removesOnlyStaleStagingFiles(@TempDir Path directory) throws Exception {
 		Instant now = Instant.parse("2026-01-01T10:00:00Z");
 		var store = new FileSystemToolResultStore(directory, Clock.fixed(now, ZoneOffset.UTC));

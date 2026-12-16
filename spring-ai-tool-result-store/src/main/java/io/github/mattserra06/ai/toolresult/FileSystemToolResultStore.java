@@ -1,9 +1,11 @@
 package io.github.mattserra06.ai.toolresult;
 
+import java.io.BufferedWriter;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStreamWriter;
 import java.io.UncheckedIOException;
 import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
@@ -62,9 +64,12 @@ public final class FileSystemToolResultStore implements ToolResultStore {
 			}
 			Path temporary = Files.createTempFile(this.directory, "writing-", ".tmp");
 			try {
-				try (var out = new DataOutputStream(Files.newOutputStream(temporary))) {
+				// Encode incrementally so a large result does not need a second, UTF-8
+				// copy.
+				try (var out = new DataOutputStream(Files.newOutputStream(temporary));
+						var writer = new BufferedWriter(new OutputStreamWriter(out, StandardCharsets.UTF_8))) {
 					out.writeLong(expiresAt.toEpochMilli());
-					out.write(content.getBytes(StandardCharsets.UTF_8));
+					writer.write(content);
 				}
 				Files.move(temporary, path(key), StandardCopyOption.ATOMIC_MOVE);
 			}

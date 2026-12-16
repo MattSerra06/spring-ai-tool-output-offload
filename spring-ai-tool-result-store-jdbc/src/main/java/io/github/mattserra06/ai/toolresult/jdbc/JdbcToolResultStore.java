@@ -1,5 +1,6 @@
 package io.github.mattserra06.ai.toolresult.jdbc;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -13,6 +14,7 @@ import javax.sql.DataSource;
 
 import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.support.SqlBinaryValue;
 import org.springframework.jdbc.support.JdbcTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -55,8 +57,12 @@ public final class JdbcToolResultStore implements ToolResultStore {
 
 	@Override
 	public void save(ToolResultKey key, String content, Instant expiresAt) {
+		// Encode before borrowing a connection. Binding a stream of known length
+		// avoids the defensive copy made by PostgreSQL's setBytes implementation.
+		byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+		var value = new SqlBinaryValue(new ByteArrayInputStream(bytes), bytes.length);
 		execute(() -> this.jdbc.update("INSERT INTO AI_TOOL_RESULT (RESULT_KEY, CONTENT, EXPIRES_AT) VALUES (?, ?, ?)",
-				key.value(), content.getBytes(StandardCharsets.UTF_8), expiresAt.toEpochMilli()));
+				key.value(), value, expiresAt.toEpochMilli()));
 	}
 
 	@Override

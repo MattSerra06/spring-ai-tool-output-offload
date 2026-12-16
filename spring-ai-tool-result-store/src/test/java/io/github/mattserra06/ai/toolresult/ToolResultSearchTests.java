@@ -115,6 +115,21 @@ class ToolResultSearchTests {
 	}
 
 	@Test
+	void stopsBeforeTheNextCandidateEvenWhenItIsAlreadyBuffered() {
+		for (int length : new int[] { 1, 32, 33, 1024 }) {
+			String query = "x".repeat(length);
+			this.store.source = "é🚀" + query + "tail";
+			var limited = new ReadToolResultCallback("scope", this.store, TEXT, 128, 3);
+			var search = new GrepToolResultCallback(limited);
+			var first = parse(search.call(input(0, query, "")));
+			assertThat(first.get("matches").size()).isZero();
+			assertThat(first.get("nextOffset").asInt()).isEqualTo(3);
+			var second = parse(search.call(input(3, query, "")));
+			assertThat(second.at("/matches/0/offset").asInt()).isEqualTo(3);
+		}
+	}
+
+	@Test
 	void matchesALongRepeatedPrefixAcrossBuffers() {
 		String query = "a".repeat(1023) + "b";
 		this.store.source = "a".repeat(1048576) + "b";

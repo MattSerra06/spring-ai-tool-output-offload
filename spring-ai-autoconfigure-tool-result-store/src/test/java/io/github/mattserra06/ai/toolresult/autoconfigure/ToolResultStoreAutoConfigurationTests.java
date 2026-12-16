@@ -23,6 +23,7 @@ import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import io.github.mattserra06.ai.toolresult.FileSystemToolResultStore;
 import io.github.mattserra06.ai.toolresult.ToolResultAdvisor;
 import io.github.mattserra06.ai.toolresult.ToolResultKey;
+import io.github.mattserra06.ai.toolresult.ToolResultLimits;
 import io.github.mattserra06.ai.toolresult.ToolResultStore;
 import io.github.mattserra06.ai.toolresult.jdbc.JdbcToolResultStore;
 
@@ -44,6 +45,25 @@ class ToolResultStoreAutoConfigurationTests {
 
 	private DataSource dataSource() {
 		return new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1", "sa", "");
+	}
+
+	@Test
+	void usesTheSamePreviewAndPageBudgetsAsManualWiring() {
+		context().run(ctx -> {
+			var limits = ctx.getBean(ToolResultStoreProperties.class).limits();
+			assertThat(limits).isEqualTo(ToolResultLimits.defaults());
+			assertThat(limits.previewTokens()).isEqualTo(128);
+			assertThat(limits.pageTokens()).isEqualTo(2048);
+		});
+	}
+
+	@Test
+	void allowsALargerPreviewWithoutChangingThePageBudget() {
+		context().withPropertyValues("spring.ai.tool-result-store.preview-tokens=512").run(ctx -> {
+			var limits = ctx.getBean(ToolResultStoreProperties.class).limits();
+			assertThat(limits.previewTokens()).isEqualTo(512);
+			assertThat(limits.pageTokens()).isEqualTo(2048);
+		});
 	}
 
 	@Test

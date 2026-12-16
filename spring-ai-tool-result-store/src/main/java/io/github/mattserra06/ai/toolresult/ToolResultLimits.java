@@ -8,6 +8,8 @@ import org.springframework.util.Assert;
 public record ToolResultLimits(int maxResultTokens, int maxBatchTokens, int previewTokens, int pageTokens,
 		Duration timeToLive, int maxScanChars) {
 
+	public static final int DEFAULT_PREVIEW_TOKENS = 128;
+
 	public static final int DEFAULT_MAX_SCAN_CHARS = 1048576;
 
 	public ToolResultLimits(int maxResultTokens, int maxBatchTokens, int previewTokens, int pageTokens,
@@ -27,6 +29,6 @@ public record ToolResultLimits(int maxResultTokens, int maxBatchTokens, int prev
 	}
 
 	public static ToolResultLimits defaults() {
-		return new ToolResultLimits(4096, 8192, 512, 2048, Duration.ofHours(1));
+		return new ToolResultLimits(4096, 8192, DEFAULT_PREVIEW_TOKENS, 2048, Duration.ofHours(1));
 	}
 }

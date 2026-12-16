@@ -13,7 +13,7 @@ import io.github.mattserra06.ai.toolresult.ToolResultLimits;
  * @param type select local files or JDBC, preferring JDBC when its module is installed
  * @param maxResultTokens threshold for a single tool response
  * @param maxBatchTokens combined threshold for a model's batch of tool calls
- * @param previewTokens maximum tokens in a reference and its excerpt
+ * @param previewTokens maximum tokens in a reference and its excerpt, defaulting to 128
  * @param pageTokens maximum tokens returned by each read
  * @param timeToLive retention period from the original write
  * @param cleanupInterval delay between expiration sweeps
@@ -34,7 +34,7 @@ public record ToolResultStoreProperties(@DefaultValue("true") boolean enabled, @
 			maxBatchTokens = Math.max(8192, maxResultTokens);
 		}
 		if (previewTokens == null) {
-			previewTokens = Math.min(512, maxResultTokens);
+			previewTokens = ToolResultLimits.DEFAULT_PREVIEW_TOKENS;
 		}
 		if (pageTokens == null) {
 			pageTokens = Math.min(2048, maxResultTokens);

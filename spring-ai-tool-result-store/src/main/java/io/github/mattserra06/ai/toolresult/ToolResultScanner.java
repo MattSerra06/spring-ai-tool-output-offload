@@ -12,6 +12,9 @@ final class ToolResultScanner {
 
 	static final int CHECKPOINT_INTERVAL = 64 * 1024;
 
+	// Bound the cost of repeated prefixes on the JDK's literal search path.
+	private static final int SHORT_QUERY_LIMIT = 32;
+
 	private final Reader source;
 
 	private final BiConsumer<Integer, Long> checkpoint;
@@ -76,16 +79,26 @@ final class ToolResultScanner {
 
 	// Keep query.length() - 1 units across chunks to cover boundary matches.
 	boolean find(String query, int endExclusive) throws IOException {
-		int[] prefix = prefixLengths(query);
+		int[] prefix = null;
 		while (this.offset < endExclusive) {
 			fill(query.length() + 1);
 			if (available() < query.length()) {
 				advance(available());
 				return false;
 			}
-			int remaining = endExclusive - this.offset;
-			int count = Math.min(remaining, available() - query.length() + 1);
-			int match = indexOf(query, prefix, count);
+			int candidates = available() - query.length() + 1;
+			int count = Math.min(endExclusive - this.offset, candidates);
+			int match;
+			// indexOf scans the whole buffer. Respect a scan limit inside it.
+			if (query.length() <= SHORT_QUERY_LIMIT && count == candidates) {
+				match = this.window.indexOf(query, this.start);
+			}
+			else {
+				if (prefix == null) {
+					prefix = prefixLengths(query);
+				}
+				match = indexOf(query, prefix, count);
+			}
 			if (match >= 0) {
 				advance(match - this.start);
 				return true;
@@ -160,16 +173,15 @@ final class ToolResultScanner {
 	}
 
 	private void consume(int count) {
+		long bytes = count;
 		for (int i = this.start; i < this.start + count; i++) {
 			char ch = this.window.charAt(i);
-			// Both halves of a supplementary code point contribute two bytes.
-			if (ch < 0x80) {
-				this.byteOffset++;
-			}
-			else {
-				this.byteOffset += ch < 0x800 || Character.isSurrogate(ch) ? 2 : 3;
+			if (ch >= 0x80) {
+				// Each half of a supplementary code point contributes two bytes.
+				bytes += ch < 0x800 || Character.isSurrogate(ch) ? 1 : 2;
 			}
 		}
+		this.byteOffset += bytes;
 		this.offset += count;
 		this.start += count;
 	}
