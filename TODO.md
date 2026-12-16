@@ -2,11 +2,12 @@
 
 ## Avant une publication stable
 
-- [ ] Exécuter un parcours avec un modèle distant autorisé et un serveur MCP de test. Utiliser des données synthétiques. Vérifier que le fournisseur accepte les deux schémas, que le modèle retrouve la seconde occurrence par `grep_tool_result` puis `read_tool_result` et que l’action initiale n’est exécutée qu’une fois. Répéter en streaming. Le test automatisé démarre un vrai serveur MCP local et utilise un modèle déterministe.
 - [ ] Valider le dimensionnement dans l’environnement cible. Mesurer les latences et le volume stocké sous charge réaliste, en tenant compte du réseau entre l’application et PostgreSQL et du compromis de `STORAGE EXTERNAL` sur les contenus compressibles.
 
 ## Points de la revue initiale couverts
 
+- [x] [Valider les deux outils avec Gemma sur AI Horde et un serveur MCP local](README.md#remote-model-and-mcp). Sur des données synthétiques, le modèle a retrouvé le reçu de la seconde occurrence et appelé le serveur une seule fois en mode classique et en streaming.
+- [x] [Comparer les performances sur fichiers et PostgreSQL](README.md#concurrent-replay) à 1, 8 et 24 clients, puis isoler les effets du pool, des écritures et de la compression.
 - [x] Conserver une action de 150 tokens face à une page de 150 tokens dans un lot de 200 en cas de panne. Vérifier la lecture et la recherche.
 - [x] Reprendre les pages après un saut ou une recherche multilingue. Les deux pages suivantes utilisent des lectures bornées. Les offsets des sélections JSON restent séparés.
 - [x] [Mesurer la mémoire de JTokkit et l’écart de comptage](docs/token-counting.md). Préserver le comportement des estimateurs personnalisés.

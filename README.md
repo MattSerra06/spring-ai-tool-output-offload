@@ -96,7 +96,7 @@ A shortened example of a stored result follows.
 }
 ```
 
-With a tight batch budget, a compact response may contain only `ref` and `read`. Both tools accept that reference.
+When the built-in estimator stops after a prefix, the preview reports `estimatedTokensAtLeast` and `countedChars` (UTF-16 units) instead of `estimatedTokens`. The bound applies to the windowed estimate. Storage still contains the original result. With a tight batch budget, a compact response may contain only `ref` and `read`. Both tools accept that reference.
 
 ### Find a match and read its context
 
@@ -164,7 +164,7 @@ spring:
 ```
 
 - **Individual and batch limits.** A batch contains every tool response to one assistant message. The processor stores results over the individual limit first. If the batch is still too large, it reduces repeatable read and grep pages before storing other results, largest first. When only the individual ceiling is overridden, the default page and preview sizes shrink to fit it and the batch ceiling grows if necessary. Explicit page and preview limits must be between 128 and the individual ceiling. The batch ceiling must accommodate one result.
-- **Counting.** Spring AI's `JTokkitTokenCountEstimator` uses CL100K_BASE by default. Supply a `TokenCountEstimator` bean to match your provider. The built-in estimator counts long inputs in Unicode-safe windows of 32,768 UTF-16 units. This bounds tokenizer memory and can change the estimate slightly at window boundaries. See [measurements and reproduction steps](docs/token-counting.md).
+- **Counting.** Spring AI's `JTokkitTokenCountEstimator` uses CL100K_BASE by default. Supply a `TokenCountEstimator` bean to match your provider. The built-in estimator counts long inputs in Unicode-safe windows of 32,768 UTF-16 units. It stops once the running count exceeds the individual limit. Custom estimators still receive the complete result. This bounds tokenizer memory and can change the estimate slightly at window boundaries. See [measurements and reproduction steps](docs/token-counting.md).
 - **Search.** `max-scan-chars` must be positive. It bounds candidate start positions in UTF-16 units per literal search, including read queries. It excludes initial positioning, JSON selection, buffered lookahead and the returned page. `page-tokens` applies to both tools, including JSON escaping.
 - **Opt out.** Set `enabled` to `false` to disable this auto-configuration. Use `type: file` to require local storage even with a data source.
 - **Store selection.** `auto` picks JDBC when the JDBC module and a single or primary data source are present, otherwise local files. Explicit `jdbc` fails fast when the required infrastructure is missing. A custom `ToolResultStore` bean takes precedence.
@@ -204,9 +204,9 @@ Use `ToolResultAdvisor.builder(processor).toolCallingManager(manager)` to keep a
 | Operation | Cost |
 | --- | --- |
 | First raw page, next page or match on the last raw grep page | One bounded file read or SQL `SUBSTRING` on a cursor hit. The store checks expiry on every request. |
-| Literal search | A forward scan with bounded memory. JDBC fetches 64 KiB slices by key and expiry. Each slice costs a round trip. A missing literal may require scanning the entire result over several calls. |
-| Arbitrary offset or lost cursor | Scans the prefix to translate UTF-16 to UTF-8. Interleaved requests can lose a cursor hint without changing the result. |
-| JSON Pointer | Parses from the beginning and materializes the selected value on each call. Prefer a narrow pointer or raw search for very large documents. |
+| Literal search | A forward scan with bounded memory. JDBC fetches 64 KiB first and up to 256 KiB per subsequent query, checking the key and expiry on each fetch. Later slices can read ahead of a match. A missing literal may require scanning the entire result over several calls. |
+| Arbitrary offset or lost cursor | Resumes at the nearest earlier byte position or scans from the start. Each request retains at most 256 positions across all results, including raw hits, page boundaries and checkpoints every 65,536 UTF-16 units. |
+| JSON Pointer | Parses the UTF-8 stream directly, validates the suffix and materializes the selected value on each call. Prefer a narrow pointer or raw search for very large documents. |
 
 Custom `ToolResultStore` implementations should override both `read` and `openStream` for efficient retrieval. The defaults load the entire value using `find`. Store immutable UTF-8 values and return an empty optional for missing or expired keys. Configure tool-call limits, connection timeouts and storage quotas at the application level. Treat retrieved content as untrusted input.
 
@@ -216,6 +216,68 @@ Custom `ToolResultStore` implementations should override both `read` and `openSt
 - The processor handles a single text part per result. It leaves composite media untouched. Calls made directly to an MCP client, tools executed by a model provider and independent managers bypass the integration.
 - Boot registers a specialized `ToolCallingAdvisor.Builder`. A custom builder or Tool Search takes precedence. Manual dispatch, including confirmation resumes on the application's own manager, bypasses reduction. Disabling tool advisor registration also removes both retrieval tools.
 - The original tool response is already materialized in memory. Paginate at the source for very large datasets. Choose JDBC for shared access across instances unless they share a private filesystem.
+
+## Performance measurements
+
+### Concurrent replay
+
+All **34,560 measured calls** returned the expected record with one source tool invocation per call. Each Spring AI `ChatClient.call()` stored a fresh copy of the [Loghub Blue Gene/L sample](https://github.com/logpai/loghub/blob/master/BGL/BGL_2k.log) (2,000 real log entries, 317,150 input bytes, 321,150 stored bytes). A scripted model searched for a timestamp on line 1,522 and read the matching page. The timings exclude remote inference and MCP transport.
+
+| Store | Clients | Requests/s before → after | Change | p50 ms before → after | p95 ms before → after | p99 ms before → after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Local files | 1 | 76.3 → 136.6 | +79% | 11.8 → 5.8 | 18.6 → 11.6 | 30.4 → 42.6 |
+| PostgreSQL | 1 | 42.7 → 59.6 | +40% | 19.2 → 12.0 | 53.4 → 33.3 | 90.2 → 115.2 |
+| Local files | 8 | 251.3 → 392.2 | +56% | 24.5 → 12.4 | 52.7 → 40.6 | 77.7 → 118.9 |
+| PostgreSQL | 8 | 139.8 → 116.1 | -17% | 47.1 → 37.0 | 114.6 → 176.3 | 207.3 → 559.7 |
+| Local files | 24 | 241.7 → 485.6 | +101% | 69.5 → 28.8 | 154.2 → 103.9 | 681.1 → 155.2 |
+| PostgreSQL | 24 | 108.9 → 171.3 | +57% | 145.2 → 109.0 | 373.4 → 263.1 | 961.8 → 545.2 |
+
+We ran three campaigns each for `e62078d` and `b191a07` (optimized). Each campaign used a fresh database and JVM, 240 warm-up calls per store and four batches of 240 calls per store and client count, alternating store order. Each before or after value covers 2,880 calls with no think time. Throughput divides calls by total batch time. Latencies cover the full client call and use nearest-rank percentiles. All batches are included.
+
+The host had a four-CPU quota. Tests used Java 21, a 2 GiB maximum heap, default store limits and PostgreSQL 17.12 in a local container with ten HikariCP connections and `max_wal_size=1GB`. Some runs shared the machine with a separate remote model check. Host load, JVM warm-up and disk stalls varied. Local file writes and synchronous PostgreSQL commits have different durability costs.
+
+### PostgreSQL under load
+
+At 24 clients, the library reduced pool checkouts from **seven to four per call**. Each call still performs one insert and one page read. The scan now takes two slice queries instead of five. Mean cumulative time inside HikariCP’s `getConnection()` went from 94.0 to 64.7 ms per call. This includes scheduling and validation.
+
+An earlier baseline reached 80.1 calls/s with a 3.84 s p99 at 24 clients. In the new baseline, one batch fell to 31.0 calls/s during a checkpoint whose slowest file sync took 5.04 s. At one sample the checkpointer was in `DataFileSync`, nine connections were waiting on `WALWrite` and one on `WalInitSync`. Slow writes can occupy the whole pool and delay reads. Waits on the write-ahead log (WAL) also occurred outside checkpoints.
+
+As a sensitivity check, excluding the fourth batch from **every** run gives 152.9 → 168.9 calls/s at 24 clients. The baseline stall accounts for part of the observed gain. The mean search stage fell from 80.4 to 38.7 ms, while the subsequent read stage rose from 19.3 to 24.4 ms. Both stages include connection acquisition.
+
+**Eight-client regression.** Throughput fell by 17% in the main replay even though median latency improved. All eight optimized calls over one second were in a single batch. Each spent more than 1.8 s before grep, with frequent WAL waits and negligible checkout delay. A separate control kept eight clients active and alternated two warmed JVMs on the same database, reversing order each round. With `max_wal_size=4GB` and no checkpoint during the ten pairs of 240-call batches, throughput went from 148.9 to 210.2 calls/s. The optimized version was faster in nine pairs but p99 increased from 133.3 to 212.2 ms. The throughput gain depends on workload and storage conditions.
+
+**JDBC control.** A separate client ran the four transactions with precomputed payload and offset, skipping tokenization, scanning and Spring AI. With 4,320 measured calls per case it reached 264.0 calls/s at 8 clients and 357.6 at 24. Raising `max_wal_size` to 4 GB gave 333.9 at 24. These separate runs show that PostgreSQL can serve 24 clients here. They cannot isolate framework overhead or establish an optimal WAL size.
+
+**Pool and compression.** Each row represents one short run of 2,400 measured calls with 24 clients, the optimized library and `max_wal_size=4GB`. Checkout time is the average across calls, adding up the four checkouts in each call.
+
+| Connections | PostgreSQL storage | Mean bytes per value | Calls/s | Checkout ms | p95 call ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4 | EXTERNAL | 321,150 | 152.4 | 116.18 | 302.4 |
+| 10 | EXTERNAL | 321,150 | 216.2 | 51.59 | 189.1 |
+| 24 | EXTERNAL | 321,150 | 220.3 | 0.08 | 174.5 |
+| 10 | EXTENDED, LZ4 | 95,748 | 247.0 | 43.19 | 170.1 |
+| 10 | EXTENDED, PGLZ | 85,159 | 135.2 | 75.31 | 391.1 |
+
+Increasing the pool from 10 to 24 eliminated most checkout delay with little change in throughput. Compression saved space on these repetitive logs but can add decompression work to range reads. Test your own payloads before changing the [storage policy](#postgresql-with-jdbc).
+
+The starter leaves pool sizing and PostgreSQL settings to the deployment. Measure checkout time alongside [PostgreSQL wait events, WAL and checkpoint statistics](https://www.postgresql.org/docs/17/monitoring-stats.html) over multiple checkpoint cycles with representative data, storage and network latency. All tests kept `fsync`, `synchronous_commit` and `full_page_writes` enabled.
+
+### Local reads
+
+For a 2,490,397-byte multilingual JSON file with 32,768 orders, a late scalar JSON Pointer took **7.76 → 3.51 ms**. A distant raw read took **7.07 → 5.93 ms** on a fresh reader. After a previous seek to the last order, jumps within the last quarter took **5.94 → 0.54 ms**, fetching a median of **2,269,106 → 24,576 bytes**. These are medians of 21 reads after 10 warm-ups, with 256-token pages. Response hashes matched across versions. JSON selection still processes the full document.
+
+### Remote model and MCP
+
+We tested Spring AI 2.1.0 with `koboldcpp/gemma-4-E4B-it` via AI Horde and a local MCP server over standard I/O. Only synthetic data went to the public model. The prompt specified the tool sequence. The model had to locate the second match and return a random eight-character receipt hidden from both the preview and the search snippets.
+
+The optimized PostgreSQL run delivered **1,004 estimated tokens** across the preview (490), grep (79) and read (435), compared with **10,560** for the original result using CL100K_BASE. That is **90.5% less tool text** at the final turn. The test capped each result at 512 tokens. This comparison excludes prompts, tool schemas, repeated history and provider billing.
+
+| Store and client mode | Correct receipt | Model turns per run | MCP invocations per run | Wall time before → after |
+| --- | --- | ---: | ---: | ---: |
+| PostgreSQL, `call()` | Yes | 4 | 1 | 81.6 s → 152.1 s |
+| Local files, `stream()` | Yes | 4 | 1 | 151.8 s → 98.4 s |
+
+An earlier local `call()` attempt stopped after grep with a provider HTTP 503. Each test allowed up to two SDK retries per model request and used a fresh receipt. Durations include public queue time. Use these individual runs to check compatibility only.
 
 ## Build and test
 
