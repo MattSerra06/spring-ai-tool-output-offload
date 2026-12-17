@@ -99,12 +99,21 @@ final class ToolResultSearch {
 	}
 
 	private Page fit(List<Excerpt> matches, Integer next, Map<Integer, Long> positions, int queryLength) {
+		// A custom estimator may assign fewer tokens to a larger page.
+		int candidateCount = this.text.usesJTokkit() ? initialMatchCount(matches) : matches.size();
 		// Measure the serialized response, including escaped characters. Reduce the
 		// number of matches first, then the excerpt of a single expensive match.
 		while (true) {
-			String json = render(matches, next);
+			String json = candidateCount < matches.size()
+					? render(matches.subList(0, candidateCount), matches.get(candidateCount).offset())
+					: render(matches, next);
 			int tokens = this.text.count(json);
 			if (tokens <= this.pageTokens) {
+				if (candidateCount < matches.size()) {
+					// Highly compressible text may still fit in a single page.
+					candidateCount = matches.size();
+					continue;
+				}
 				// Budgeting can move the excerpt start. Remember only the final
 				// position so either offset can be read directly, also after UTF-8 text.
 				for (Excerpt match : matches) {
@@ -116,10 +125,15 @@ final class ToolResultSearch {
 				}
 				return new Page(json, Map.copyOf(positions), tokens);
 			}
-			if (matches.size() > 1) {
-				int keep = Math.max(1, (int) ((long) matches.size() * this.pageTokens / tokens));
-				next = matches.get(keep).offset();
-				matches.subList(keep, matches.size()).clear();
+			if (candidateCount > 1) {
+				// A prefix can overrepresent expensive early hits. Round up
+				// its estimate and remeasure, always dropping at least one hit.
+				long scaled = (long) candidateCount * this.pageTokens;
+				candidateCount = candidateCount < matches.size()
+						? Math.min(candidateCount - 1, (int) Math.ceilDiv(scaled, tokens))
+						: Math.max(1, (int) (scaled / tokens));
+				next = matches.get(candidateCount).offset();
+				matches.subList(candidateCount, matches.size()).clear();
 			}
 			else if (!matches.isEmpty() && !matches.getFirst().content().isEmpty()) {
 				matches.set(0, matches.getFirst().shorter(queryLength));
@@ -128,6 +142,20 @@ final class ToolResultSearch {
 				return new Page(ToolResultText.error("Token budget too small"), Map.of(), -1);
 			}
 		}
+	}
+
+	// As for read pages, four characters per token is only a sizing hint. Try
+	// a prefix only if it can save at least half the matches. Include at least
+	// two so a failed probe can reduce the match count before trimming context.
+	private int initialMatchCount(List<Excerpt> matches) {
+		int chars = 0;
+		for (int i = 0; i < matches.size() / 2; i++) {
+			chars += matches.get(i).content().length();
+			if (i > 0 && chars >= 4L * this.pageTokens) {
+				return i + 1;
+			}
+		}
+		return matches.size();
 	}
 
 	private static String render(List<Excerpt> matches, Integer next) {

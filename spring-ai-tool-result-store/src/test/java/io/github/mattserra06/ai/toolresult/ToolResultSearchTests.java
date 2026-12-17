@@ -338,6 +338,66 @@ class ToolResultSearchTests {
 	}
 
 	@Test
+	void keepsEveryHitWhenDenseAndSparseExcerptsShareAPage() throws IOException {
+		var input = new StringBuilder();
+		for (int i = 0; i < 20; i++) {
+			input.append("hit").append(i >= 2 && i <= 5 ? "界".repeat(50) + " ".repeat(43) : " ".repeat(93));
+		}
+		var search = new ToolResultSearch(TEXT, 128, input.length());
+		int offset = 0;
+		int hits = 0;
+		int pages = 0;
+		while (true) {
+			var scanner = new ToolResultScanner(new StringReader(input.substring(offset)), offset, 0);
+			var page = search.search(scanner, "hit", GrepContext.NONE);
+			var result = parse(page.json());
+			pages++;
+			for (var hit : result.get("matches")) {
+				assertThat(hit.get("offset").asInt()).isEqualTo(hits++ * 96);
+			}
+			if (!result.has("nextOffset")) {
+				break;
+			}
+			int next = result.get("nextOffset").asInt();
+			assertThat(next).isGreaterThan(offset).isEqualTo(hits * 96);
+			offset = next;
+		}
+		assertThat(hits).isEqualTo(20);
+		assertThat(pages).isLessThanOrEqualTo(4);
+	}
+
+	@Test
+	void triesAllMatchesWhenALargePrefixCompressesWell() throws IOException {
+		String source = ("hit" + " ".repeat(600)).repeat(19);
+		var scanner = new ToolResultScanner(new StringReader(source), 0, 0);
+		var context = new GrepContext(1, 1, false);
+		scanner.retainPrefix(context.prefixLength());
+		var page = new ToolResultSearch(TEXT, 1024, source.length()).search(scanner, "hit", context);
+		var json = ToolResultText.JSON.readTree(page.json());
+		assertThat(json.get("matches").size()).isEqualTo(19);
+		assertThat(json.has("nextOffset")).isFalse();
+		assertThat(TEXT.count(page.json())).isEqualTo(page.tokens()).isLessThanOrEqualTo(1024);
+	}
+
+	@Test
+	void givesNonMonotonicEstimatorsTheEntirePage() throws IOException {
+		var sizes = new ArrayList<Integer>();
+		var text = new ToolResultText(new JTokkitTokenCountEstimator() {
+			@Override
+			public int estimate(String json) {
+				int size = ToolResultText.JSON.readTree(json).get("matches").size();
+				sizes.add(size);
+				return size == 20 ? 10 : 200;
+			}
+		});
+		String source = ("hit" + "x".repeat(100)).repeat(20);
+		var scanner = new ToolResultScanner(new StringReader(source), 0, 0);
+		var page = new ToolResultSearch(text, 128, source.length()).search(scanner, "hit", GrepContext.NONE);
+		assertThat(sizes).containsExactly(20);
+		assertThat(page.tokens()).isEqualTo(10);
+	}
+
+	@Test
 	void shrinksContextAroundTheMatchAndPaginatesWithoutSkippingHits() {
 		String block = "🚀".repeat(300) + "needle" + "界".repeat(300) + "\n";
 		this.store.source = block.repeat(23);
