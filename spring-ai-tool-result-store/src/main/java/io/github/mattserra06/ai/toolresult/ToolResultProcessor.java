@@ -233,7 +233,7 @@ public final class ToolResultProcessor {
 			var key = reader.key(replacement.ref());
 			try {
 				save(key, content);
-				reader.rememberLength(key, content.length());
+				reader.rememberLength(key, content);
 			}
 			catch (RuntimeException ex) {
 				logger.warn("Tool result storage unavailable (" + ex.getClass().getSimpleName()

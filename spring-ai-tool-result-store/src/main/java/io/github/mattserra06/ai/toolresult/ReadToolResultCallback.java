@@ -94,9 +94,17 @@ final class ReadToolResultCallback implements ToolCallback {
 		this.pageTokens = pageTokens;
 	}
 
-	void rememberLength(ToolResultKey key, int length) {
+	void rememberLength(ToolResultKey key, String content) {
 		if (this.store instanceof SearchableToolResultStore) {
-			this.checkpoints.rememberLength(key, length);
+			// A non-ASCII prefix rules out single-byte search. Bound the work on
+			// save and leave verification of the full result to the store.
+			int end = Math.min(content.length(), 1024);
+			for (int i = 0; i < end; i++) {
+				if (content.charAt(i) >= 0x80) {
+					return;
+				}
+			}
+			this.checkpoints.rememberLength(key, content.length());
 		}
 	}
 

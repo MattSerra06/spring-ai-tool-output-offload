@@ -66,6 +66,27 @@ class SearchableToolResultStoreTests {
 	}
 
 	@Test
+	void skipsSingleByteSearchForMultibytePrefixesButStillChecksExpiry() {
+		String ref = store("é😀needle " + "x ".repeat(512));
+		String request = ToolResultText.JSON.writeValueAsString(Map.of("ref", ref, "query", "needle"));
+		assertThat(this.reader.call(request)).contains("\"offset\":3");
+		assertThat(this.reader.retrieve(request, true)).contains("\"offset\":3");
+		this.store.content = null;
+		assertThat(this.reader.call(request)).contains("Unknown or expired");
+		assertThat(this.store.searches).isZero();
+	}
+
+	@Test
+	void anAsciiPrefixStillNeedsStoreVerification() {
+		String ref = store("x ".repeat(512) + "é😀needle");
+		this.store.fallback = true;
+		String request = ToolResultText.JSON
+			.writeValueAsString(Map.of("ref", ref, "offset", 1027, "query", "needle"));
+		assertThat(this.reader.call(request)).contains("\"offset\":1027");
+		assertThat(this.store.searches).isOne();
+	}
+
+	@Test
 	void streamsWhenAStoreDoesNotImplementContextSearch() {
 		String ref = store("start\nprefix\nneedle\nsuffix\n" + "x ".repeat(512));
 		String request = ToolResultText.JSON
