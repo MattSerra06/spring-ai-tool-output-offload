@@ -1,6 +1,7 @@
 package io.github.mattserra06.ai.toolresult.jdbc;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -100,21 +101,34 @@ class JdbcToolResultStoreTests {
 	}
 
 	@Test
+	void interruptionStopsStreamingBeforeAnotherQuery() throws IOException {
+		var source = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1", "sa", "");
+		new ResourceDatabasePopulator(new DefaultResourceLoader().getResource(JdbcToolResultStore.SCHEMA))
+			.execute(source);
+		var jdbc = new CountingJdbcTemplate(source);
+		var store = new JdbcToolResultStore(jdbc, Clock.systemUTC());
+		var key = ToolResultKey.of("scope", UUID.randomUUID());
+		store.save(key, "a".repeat(1024 * 1024), Instant.now().plusSeconds(60));
+		try (var stream = store.openStream(key, 0).orElseThrow()) {
+			assertThat(stream.readNBytes(64 * 1024)).hasSize(64 * 1024);
+			try {
+				Thread.currentThread().interrupt();
+				assertThatThrownBy(stream::readAllBytes).isInstanceOf(InterruptedIOException.class);
+				assertThat(Thread.currentThread().isInterrupted()).isTrue();
+			}
+			finally {
+				Thread.interrupted();
+			}
+			assertThat(jdbc.queries).isEqualTo(1);
+		}
+	}
+
+	@Test
 	void growsSlicesLazilyAndStopsAtExactChunkBoundaries() throws IOException {
 		var source = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1", "sa", "");
 		new ResourceDatabasePopulator(new DefaultResourceLoader().getResource(JdbcToolResultStore.SCHEMA))
 			.execute(source);
-		var jdbc = new JdbcTemplate(source) {
-
-			int queries;
-
-			@Override
-			public <T> List<T> query(String sql, PreparedStatementSetter setter, RowMapper<T> mapper) {
-				this.queries++;
-				return super.query(sql, setter, mapper);
-			}
-
-		};
+		var jdbc = new CountingJdbcTemplate(source);
 		Instant now = Instant.parse("2026-01-01T10:00:00Z");
 		var store = new JdbcToolResultStore(jdbc, Clock.fixed(now, ZoneOffset.UTC));
 		var key = ToolResultKey.of("user/a", UUID.randomUUID());
@@ -270,6 +284,22 @@ class JdbcToolResultStoreTests {
 		assertThat(batches).containsExactly(2, 2, 1);
 		assertThat(jdbc.queryForObject(expired, Integer.class, clock.millis())).isZero();
 		assertThat(store.find(live)).contains("live");
+	}
+
+	private static final class CountingJdbcTemplate extends JdbcTemplate {
+
+		private int queries;
+
+		CountingJdbcTemplate(DataSource source) {
+			super(source);
+		}
+
+		@Override
+		public <T> List<T> query(String sql, PreparedStatementSetter setter, RowMapper<T> mapper) {
+			this.queries++;
+			return super.query(sql, setter, mapper);
+		}
+
 	}
 
 }

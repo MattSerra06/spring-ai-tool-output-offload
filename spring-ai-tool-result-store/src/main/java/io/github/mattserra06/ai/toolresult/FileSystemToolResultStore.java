@@ -146,7 +146,7 @@ public final class FileSystemToolResultStore implements ToolResultStore {
 	/**
 	 * Remove expired results and staging files last modified over an hour ago. If an
 	 * entry cannot be read or deleted, continue the sweep and report the first I/O
-	 * failure afterwards.
+	 * failure afterwards. An interrupt stops the sweep between entries.
 	 * @throws UncheckedIOException if an I/O error occurs during cleanup
 	 */
 	@Override
@@ -158,6 +158,9 @@ public final class FileSystemToolResultStore implements ToolResultStore {
 		IOException failure = null;
 		try (var entries = Files.newDirectoryStream(this.directory)) {
 			for (Path entry : entries) {
+				if (Thread.currentThread().isInterrupted()) {
+					break;
+				}
 				try {
 					if (expired(entry, now)) {
 						Files.deleteIfExists(entry);

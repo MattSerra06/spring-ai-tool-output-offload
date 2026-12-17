@@ -3,6 +3,7 @@ package io.github.mattserra06.ai.toolresult.jdbc;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
@@ -185,6 +186,10 @@ public final class JdbcToolResultStore implements SearchableToolResultStore {
 				() -> PostgreSqlToolResultSearch.search(this.jdbc, key, request, this.clock, precedingChars));
 	}
 
+	/**
+	 * Fetch additional slices lazily. An interrupted reader throws
+	 * {@link InterruptedIOException} before fetching another slice.
+	 */
 	@Override
 	public Optional<InputStream> openStream(ToolResultKey key, long byteOffset) {
 		// PostgreSQL's JDBC driver materializes bytea even with getBinaryStream().
@@ -290,6 +295,9 @@ public final class JdbcToolResultStore implements SearchableToolResultStore {
 				throw new IOException("Stream closed");
 			}
 			if (this.position == this.chunk.length && this.mayHaveMore) {
+				if (Thread.currentThread().isInterrupted()) {
+					throw new InterruptedIOException("Tool result read interrupted");
+				}
 				this.chunk = JdbcToolResultStore.this.read(this.key, this.nextOffset, SCAN_CHUNK_SIZE)
 					.orElseThrow(() -> new IOException("Tool result expired or removed during read"));
 				this.nextOffset += this.chunk.length;

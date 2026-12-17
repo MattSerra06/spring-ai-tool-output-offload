@@ -80,6 +80,27 @@ class FileSystemToolResultStoreTests {
 	}
 
 	@Test
+	void interruptedCleanupLeavesExpiredFilesForAnotherInstance(@TempDir Path directory) throws IOException {
+		var store = new FileSystemToolResultStore(directory);
+		for (int i = 0; i < 3; i++) {
+			store.save(ToolResultKey.of("user/a", UUID.randomUUID()), "expired", Instant.EPOCH);
+		}
+		try {
+			Thread.currentThread().interrupt();
+			store.deleteExpired();
+			assertThat(Thread.currentThread().isInterrupted()).isTrue();
+		}
+		finally {
+			Thread.interrupted();
+		}
+		try (var files = Files.list(directory)) {
+			assertThat(files).hasSize(3);
+		}
+		new FileSystemToolResultStore(directory).deleteExpired();
+		assertThat(directory).isEmptyDirectory();
+	}
+
+	@Test
 	void corruptHeaderDoesNotPreventTheRestOfTheSweep(@TempDir Path directory) throws Exception {
 		Instant now = Instant.parse("2026-01-01T10:00:00Z");
 		var store = new FileSystemToolResultStore(directory, Clock.fixed(now, ZoneOffset.UTC));
