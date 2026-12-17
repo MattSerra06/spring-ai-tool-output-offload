@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="184" viewBox="0 0 960 184" role="img" aria-labelledby="title description">
+  <title id="title">Spring AI Tool Result Store</title>
+  <desc id="description">A magnifying glass highlights one line of a stored document.</desc>
+  <rect width="960" height="184" rx="18" fill="#f3faef"/>
+  <g font-family="Arial, Helvetica, sans-serif" font-weight="bold">
+    <text x="40" y="64" font-size="35" fill="#39772a">Spring AI</text>
+    <text x="38" y="137" font-size="67" letter-spacing="-2" fill="#17382c">Tool Result Store</text>
+  </g>
+  <g fill="none" stroke="#88be6b" stroke-width="2">
+    <path d="M653 68H731Q748 68 748 52V48Q748 32 765 32H799M610 92H800M672 116H732Q748 116 748 132V136Q748 152 765 152H797"/>
+    <g fill="#6db33f" stroke="none">
+      <circle cx="653" cy="68" r="4"/><circle cx="610" cy="92" r="4"/><circle cx="672" cy="116" r="4"/>
+    </g>
+  </g>
+  <g stroke-linejoin="round" stroke-linecap="round">
+    <rect x="777" y="25" width="113" height="134" rx="10" fill="#d5efc7" stroke="#6db33f" stroke-width="2" transform="rotate(-9 833 92)"/>
+    <rect x="788" y="24" width="110" height="134" rx="10" fill="#fff" stroke="#23513a" stroke-width="3"/>
+    <path d="M806 45H850M806 62H879M806 79H868M806 113H875M806 130H850" fill="none" stroke="#abc6af" stroke-width="5"/>
+    <path d="M806 96H879" stroke="#6db33f" stroke-width="7"/>
+    <circle cx="870" cy="96" r="29" fill="#effbe8" stroke="#19392e" stroke-width="5"/>
+    <path d="M892 118 921 147" stroke="#19392e" stroke-width="10"/>
+    <path d="M853 96H887" stroke="#62ab36" stroke-width="9"/>
+  </g>
+</svg>

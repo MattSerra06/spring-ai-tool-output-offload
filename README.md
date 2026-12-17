@@ -1,58 +1,89 @@
-# Spring AI Tool Result Store
+# ![Spring AI Tool Result Store](docs/images/banner.svg)
 
-Keep large tool results out of the model’s context. This Spring AI starter saves the original text in local files or PostgreSQL. The model gets a short preview and a reference it can search or read without repeating the action.
+Keep large tool results out of the model's context without losing the original text. This independent Spring Boot starter works with Spring AI's `ChatClient`, including Java tools, functions and MCP callbacks in both `call()` and `stream()`.
 
-[Quick start](#quick-start) · [Architecture](#architecture) · [Design choices](#design-choices) · [Configuration](#configuration) · [Benchmarks](docs/benchmarks.md) · [Code guide](docs/README.md)
+By default, the starter saves results over **4,096 estimated tokens** in local files or PostgreSQL. It also limits a batch to **8,192 tokens**. The model can search or read a saved result by reference without repeating the action.
 
-## Tokens, cost and completion time
+[Quick start](#quick-start) · [What the model sees](#what-the-model-sees) · [Configuration](#configuration) · [Benchmarks](#benchmarks) · [Documentation](docs/README.md)
 
-**The six-row result stayed inline.** Enabling the starter still added two tool definitions to each model call. On the three mid-sized tasks, storage lowered the API bill but added a model call. Only the 1 MiB lookup was both cheaper and faster on average.
+> **One tracking code, two outcomes.** Compact retrieval cut estimated API cost by 79.4% on 300 rows but added 2.22 s. On a 1 MiB manifest it cut cost by 99.76% and saved 0.80 s. [See the token counts, costs and timings](#benchmarks).
 
-The starter decides by **estimated tokens**. A result stays inline up to 4,096 tokens if the batch also fits within 8,192. [Why these defaults?](#why-these-defaults)
+## Quick start
 
-We compared the same tasks with the starter enabled and disabled on Luna, Terra, Sol and Astra. Each row shows the change relative to sending the full result with the starter disabled. We averaged 12 attempts per configuration. **Positive time means slower.**
+**Java 21+ · Spring AI 2.1.0 · Spring Boot 4.2.0**
 
-| Rows | Tokens | Cost | Time (s) |
-| ---: | ---: | ---: | ---: |
-| 6 | +130.6% | +107.6% | +1.29 |
-| 300 | −78.5% | −79.4% | +2.22 |
-| 300¹ | −84.4% | −72.8% | +2.37 |
-| 4,260 | −98.3% | −98.4% | +0.83 |
-| 13,650 | −99.51% | −99.76% | −0.80 |
+Build this independent library once from the repository root to install the snapshot in your local Maven repository.
 
-The agent looked up a tracking code. The task marked ¹ also required a signed receipt from another tool. The four larger comparisons use **Compact** (128-token previews, 256-token pages). The six-row test never needed a preview. The starter defaults to 128-token previews and 2,048-token pages.
+```sh
+sh mvnw clean install
+```
 
-- **6 rows · 506 bytes.** No save, read or grep. The two tool definitions added 560 input tokens across two model calls. Mean time rose from 2.33 to 3.62 s and estimated cost more than doubled. This timing includes remote inference and network variability.
-- **300 rows · 23 KB.** The manifest exceeded the individual limit and was saved once. Tracking took 2.30 → 4.52 s and was faster in only 1 of 12 pairs. The receipt took 3.41 → 5.78 s and was slower in all 12.
-- **4,260 rows · 331 KB.** Mean time rose from 3.65 to 4.49 s. Compact returned 12/12 exact answers. The full result scored 11/12 because Sol skipped the source tool once. Excluding that pair, time still rose from 3.85 to 4.33 s.
-- **13,650 rows · 1 MiB.** Total tokens fell from 354,085 to 1,737 and estimated cost from $2.4562 to $0.0058 per task. The full result triggered long-context pricing. Mean time fell from 5.03 to 4.23 s across models. Compact was [faster in 8 of 12 pairs](docs/benchmarks.md#how-often-was-storage-faster). Astra took 7.67 → 5.21 s while Sol took 2.62 → 5.52 s.
+On Windows use `.\mvnw.cmd clean install`. In a Spring AI application with a configured chat model, add **one** starter, then [register tools on your client](#use-the-existing-chatclient).
 
-**When to use it.** Filter at the source when the tool supports it. For consistently small results, disable the starter with `spring.ai.tool-result-store.enabled=false`. Storage is useful when the tool must return a large document and the answer fits in a short excerpt. We did not measure whole-document summaries or tasks that need many pages.
+### Local files
 
-<details>
-<summary>Estimated cost per 1,000 tasks and test settings</summary>
+```xml
+<dependency>
+    <groupId>io.github.mattserra06</groupId>
+    <artifactId>spring-ai-starter-tool-result-store</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+</dependency>
+```
 
-| Rows | Starter off | Starter on |
-| ---: | ---: | ---: |
-| 6 | $1.44 | $3.00 |
-| 300 | $28.13 | $5.80 |
-| 300¹ | $29.75 | $8.10 |
-| 4,260 | $361.19 | $5.81 |
-| 13,650 | $2,456.19 | $5.79 |
+No configuration is required. Files are created on demand under `~/.spring-ai/tool-results`. Use a private, writable directory on a filesystem that supports atomic moves.
 
-These are projected API charges per 1,000 tasks with an equal mix of the four models. The estimates include ordinary input, cache reads and writes, output and long-context pricing across every turn. They exclude application and database costs.
+### PostgreSQL with JDBC
 
-The [full benchmark](docs/benchmarks.md#agent-benchmark-with-and-without-storage) covers 168 tasks and 467 model calls with PostgreSQL 17. Each model ran three trials per scenario and setting. Time covers the entire `ChatClient.call()`, including the network and tool execution. Changes use unrounded means and include incorrect answers.
+```xml
+<dependency>
+    <groupId>io.github.mattserra06</groupId>
+    <artifactId>spring-ai-starter-tool-result-store-jdbc</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+</dependency>
+<dependency>
+    <groupId>org.postgresql</groupId>
+    <artifactId>postgresql</artifactId>
+    <scope>runtime</scope>
+</dependency>
+```
 
-The 512-token preview and 2,048-token page settings were used for the six-row test and also cut cost on both 300-row tasks, by 51.3% for tracking and 49.9% for receipts. Mean times rose to 4.29 and 9.39 s. One 43.06 s receipt task raised the latter mean well above the 6.57 s median.
+The JDBC starter uses the application's single or primary `DataSource`. Omit the driver declaration if your application already has it. With an existing PostgreSQL connection, these are the only settings needed to require JDBC and initialize its table.
 
-[All models and settings](docs/benchmarks.md#agent-benchmark-with-and-without-storage) · [90 local checks at current defaults](docs/benchmarks.md#deterministic-manifest-checks)
+```yaml
+spring:
+  ai:
+    tool-result-store:
+      type: jdbc
+      jdbc:
+        initialize-schema: always
+```
 
-</details>
+For production, follow the [PostgreSQL setup guide](docs/postgresql.md#set-up-the-schema) to manage the schema with Flyway or Liquibase and grant only the required privileges. Use `initialize-schema: never` when migrations own the schema. Rolling back a Spring transaction also discards results saved within it.
+
+### Use the existing ChatClient
+
+Inject Spring Boot's `ChatClient.Builder` and register tools as usual. Here `orderTools` is an application bean with `@Tool` methods and `mcpTools` is a Spring AI `ToolCallbackProvider`.
+
+```java
+ChatClient client = builder.build();
+
+String answer = client.prompt()
+    .user("Which orders have a failed payment?")
+    .tools(orderTools, mcpTools)
+    .call()
+    .content();
+```
+
+On requests with tools, the starter reserves two names. A conflicting tool fails the request before execution.
+
+- `grep_tool_result` locates literal matches in one saved result.
+- `read_tool_result` reads a page starting at a match or any valid offset.
+
+Both run inside the application. Each accepts at most 65,536 UTF-16 units of serialized arguments. The model never needs filesystem or database credentials. For clients without Boot, see [manual wiring](#manual-wiring).
 
 ## What the model sees
 
-In the 1 MiB example, the model calls the manifest tool once. The preview shows the first and last tickets. The requested ticket, `T57983`, is in the middle, so the model searches the saved result.
+Suppose a delivery tool returns a 1 MiB manifest and the model needs the tracking code for one ticket. The model calls the manifest tool once. The preview shows the first and last tickets. The requested ticket, `T57983`, is in the middle, so the model searches the saved result.
 
 ![Without storage the model receives 13,650 rows. With storage it receives a preview, searches for T57983 and gets tracking code AB29D575.](docs/images/model-context.svg)
 
@@ -104,81 +135,6 @@ The model can answer `AB29D575` immediately. The match starts at `541918`. The s
 
 </details>
 
-## Quick start
-
-**Java 21+ · Spring AI 2.1.0 · Spring Boot 4.2.0**
-
-This independent starter supports `call()` and `stream()` with Java tools, functions and MCP callbacks. Build the snapshot from this checkout once to make it available in your local Maven repository.
-
-```sh
-sh mvnw clean install
-```
-
-On Windows use `.\mvnw.cmd clean install`. In an existing Spring AI application with a chat model, choose **one** starter.
-
-### Local files
-
-```xml
-<dependency>
-    <groupId>io.github.mattserra06</groupId>
-    <artifactId>spring-ai-starter-tool-result-store</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
-</dependency>
-```
-
-No configuration is required. Files are created on demand under `~/.spring-ai/tool-results`. Use a private, writable directory on a filesystem that supports atomic moves.
-
-### PostgreSQL with JDBC
-
-```xml
-<dependency>
-    <groupId>io.github.mattserra06</groupId>
-    <artifactId>spring-ai-starter-tool-result-store-jdbc</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
-</dependency>
-<dependency>
-    <groupId>org.postgresql</groupId>
-    <artifactId>postgresql</artifactId>
-    <scope>runtime</scope>
-</dependency>
-```
-
-The JDBC starter uses the application's single or primary `DataSource`. Omit the driver declaration if your application already has it. With an existing PostgreSQL connection, these are the only settings needed to require JDBC and initialize its table.
-
-```yaml
-spring:
-  ai:
-    tool-result-store:
-      type: jdbc
-      jdbc:
-        initialize-schema: always
-```
-
-For Flyway or Liquibase, apply [schema.sql](spring-ai-tool-result-store-jdbc/src/main/resources/io/github/mattserra06/ai/toolresult/jdbc/schema.sql) followed by [postgresql.sql](spring-ai-tool-result-store-jdbc/src/main/resources/io/github/mattserra06/ai/toolresult/jdbc/postgresql.sql) in a migration. Set `spring.ai.tool-result-store.jdbc.initialize-schema` to `never`. The default `embedded` creates the table on H2 only among the tested databases. The application needs SELECT, INSERT and DELETE on `AI_TOOL_RESULT`. Automatic initialization also needs DDL privileges and fails on SQL errors by default. JDBC writes participate in an existing Spring transaction. Rolling it back invalidates new references. Savepoints isolate ordinary SQL errors from the caller.
-
-The bundled PostgreSQL initializer sets `CONTENT` to `STORAGE EXTERNAL`. This lets PostgreSQL fetch ranges from out-of-line `bytea` values without repeatedly decompressing the prefix. Plan for more disk use on compressible data. The change needs table ownership and an exclusive lock the first time. It does not rewrite existing values. The second script is optional for correctness if you manage storage yourself. Prefer migrations and a separate, least-privileged runtime role in production.
-
-### Use the existing ChatClient
-
-Inject Spring Boot's `ChatClient.Builder` and register tools as usual. Here `orderTools` is an application bean with `@Tool` methods and `mcpTools` is a Spring AI `ToolCallbackProvider`.
-
-```java
-ChatClient client = builder.build();
-
-String answer = client.prompt()
-    .user("Which orders have a failed payment?")
-    .tools(orderTools, mcpTools)
-    .call()
-    .content();
-```
-
-On requests with tools, the starter reserves two names. A conflicting tool fails the request before execution.
-
-- `grep_tool_result` locates literal matches in one saved result.
-- `read_tool_result` reads a page starting at a match or any valid offset.
-
-Both run inside the application. Each accepts at most 65,536 UTF-16 units of serialized arguments. Neither needs filesystem or database credentials from the model.
-
 ## Architecture
 
 `ToolResultAdvisor` installs both retrieval tools before the Spring AI tool loop starts. The existing `ToolCallingManager` executes the tools. Its decorator passes the latest response batch to `ToolResultProcessor` before the next model call.
@@ -187,15 +143,15 @@ Both run inside the application. Each accepts at most 65,536 UTF-16 units of ser
 
 A result stays inline when it fits both the individual and batch budgets. For larger batches, the processor reserves space for references before it writes anything. The original tool response still exists in application memory. A fully direct return goes straight to the caller.
 
-[Follow a request through the classes](docs/README.md#follow-one-tool-result) · [Architecture en français](docs/architecture-spring-ai-2.1.md) · [PostgreSQL operations](docs/postgresql.md)
+[Follow a request through the classes](docs/README.md#follow-one-tool-result) · [Spring AI integration](docs/design/spring-ai-integration.md) · [PostgreSQL operations](docs/postgresql.md)
 
 ### Design choices
 
-Local agents can give a model a file path and a shell. A Spring application may serve several tenants across multiple instances. We kept the ability to revisit the original output and gave the model two operations on one authorized result.
+Some [agent harnesses](docs/design/agent-harnesses.md) give the model a file path and a shell. A Spring application may serve several tenants across multiple instances. We kept the ability to revisit the original output and gave the model two operations on one authorized result.
 
-- **Preview and recovery.** [OpenClaw](research/agent-tool-outputs.md#openclaw) and [OpenCode](research/agent-tool-outputs.md#opencode) preserve the full output and show an excerpt. We keep the beginning and end when space allows. A failed save never produces a reference.
-- **Two budgets.** [Hermes Agent](research/agent-tool-outputs.md#hermes-agent) checks individual results and their combined size. We measure both in tokens, including the JSON the model will see.
-- **Targeted retrieval.** [Copilot in VS Code](research/agent-tool-outputs.md#github-copilot) makes saved JSON inspectable. [Deep Agents](research/agent-tool-outputs.md#six-autres-implémentations) supports literal search and paged reads. We use a JSON Pointer for a known field and literal matches with text offsets for unknown locations, even in a single long line.
+- **Preview and recovery.** [OpenClaw](docs/design/agent-harnesses.md#openclaw) and [OpenCode](docs/design/agent-harnesses.md#opencode) preserve the full output and show an excerpt. We keep the beginning and end when space allows. A failed save never produces a reference.
+- **Two budgets.** [Hermes Agent](docs/design/agent-harnesses.md#hermes-agent) checks individual results and their combined size. We measure both in tokens, including the JSON the model will see.
+- **Targeted retrieval.** [Copilot in VS Code](docs/design/agent-harnesses.md#github-copilot) makes saved JSON inspectable. [Deep Agents](docs/design/agent-harnesses.md#deep-agents) supports literal search and paged reads. We use a JSON Pointer for a known field and literal matches with text offsets for unknown locations, even in a single long line.
 
 The trade-off is an extra model turn when the preview is insufficient. The same [scoped reference](#isolation-and-failure-handling) works with either backend. The application controls access and expiry. The model never needs a path, SQL or a shell.
 
@@ -386,9 +342,78 @@ With a single or primary Micrometer `MeterRegistry`, Boot registers the followin
 
 Use provider usage counters for billing. These text estimates exclude later reads, extra turns, prompt caching and model-specific pricing.
 
-## Performance measurements
+## Benchmarks
 
-The [agent comparison](#tokens-cost-and-completion-time) measures complete tasks with remote models. The following checks cover source filtering, tool selection and database load.
+### When does offloading start?
+
+The starter checks estimated tool text, including JSON escaping. A single result of **4,096 tokens stays inline**. At **4,097** it is saved. Several smaller results can also trigger storage when their combined text exceeds **8,192 tokens**. For example, three 3,000-token results require one save. [See the boundary tests](docs/benchmarks.md#what-gets-stored).
+
+### Tokens, cost and completion time
+
+We asked four models to find **one tracking code** in manifests of three sizes. Each stored lookup saved the manifest once and used one read or grep. Each row averages 12 attempts per configuration across Luna, Terra, Sol and Astra.
+
+![Compact retrieval compared with full results. At 300 rows, tokens fell 78.5%, cost fell 79.4% and time rose 2.22 seconds. At 13,650 rows, tokens fell 99.51%, cost fell 99.76% and time fell 0.80 seconds.](docs/images/lookup-metrics.svg)
+
+**Full** sends the entire result with the starter disabled. **Stored** uses the Compact settings from the remote benchmark, with 128-token previews and 256-token pages. The [starter defaults](#why-these-defaults) use the same preview and larger 2,048-token pages.
+
+#### Total tokens per task
+
+The totals include all model calls, tool definitions, repeated history and generated output. For comparison, a [local check with the starter defaults](docs/benchmarks.md#how-much-tool-text-reaches-the-model) measured the tool text alone. At 300 rows, the original averaged 7,903 tokens and the preview plus one grep response averaged 172.
+
+| Rows | Full | Stored | Saved |
+| ---: | ---: | ---: | ---: |
+| 300 | 8,058 | 1,735 | 78.5% |
+| 4,260 | 101,510 | 1,734 | 98.3% |
+| 13,650 | 354,085 | 1,737 | 99.51% |
+
+#### Estimated API cost per 1,000 tasks in USD
+
+| Rows | Full | Stored | Saved |
+| ---: | ---: | ---: | ---: |
+| 300 | 28.13 | 5.80 | 79.4% |
+| 4,260 | 361.19 | 5.81 | 98.4% |
+| 13,650 | 2,456.19 | 5.79 | 99.76% |
+
+**Why is the stored cost nearly flat?** The model sees a bounded preview and one excerpt at all three sizes. The full 1 MiB manifest triggered long-context pricing. With storage, the three estimates are all about $5.80 per 1,000 lookups. Small variations in generated tokens and model-specific rates explain the [cent-level differences](docs/benchmarks.md#why-stored-lookups-cost-about-the-same). These figures exclude database and application costs.
+
+#### Mean completion time in seconds
+
+| Rows | Full | Stored | Change |
+| ---: | ---: | ---: | ---: |
+| 300 | 2.30 | 4.52 | +2.22 |
+| 4,260 | 3.65 | 4.49 | +0.83 |
+| 13,650 | 5.03 | 4.23 | −0.80 |
+
+Retrieval adds a model turn. Storage was faster in **1 of 12** pairs at 300 rows, **3 of 12** at 4,260 and **8 of 12** at 13,650. Even on the largest input, Astra took 7.67 → 5.21 s while Sol took 2.62 → 5.52 s. Whole-document summaries may require many more pages.
+
+All 36 stored lookups returned the exact code. Sol skipped the source tool once with the full 4,260-row manifest. The tables include that attempt. On the 11 successful pairs at that size, time still rose from 3.85 to 4.33 s.
+
+### A second business tool changes the cost
+
+The receipt task uses the same **300-row manifest** but must pass the tracking code to another tool. That step brings the stored task to four model calls, compared with three for tracking alone.
+
+| Receipt task | Full | Stored |
+| --- | ---: | ---: |
+| Model calls | 3 | 4 |
+| Total tokens | 16,058 | 2,497 |
+| USD per 1,000 tasks | 29.75 | 8.10 |
+| Mean time | 3.41 s | 5.78 s |
+| Exact answers | 12/12 | 12/12 |
+
+Storage reduced tokens by 84.4% and estimated cost by 72.8%. It added 2.37 s on average and took longer in every pair.
+
+### Below the threshold
+
+The six-row control measured 166–167 tool tokens. **No result was saved or retrieved.** Registering the two retrieval tools still added 560 input tokens across two calls. Mean task cost rose from $1.44 to $3.00 per 1,000 tasks and time rose from 2.33 s to 3.62 s. Increasing the threshold cannot remove tool definitions. If results are consistently small, set `spring.ai.tool-result-store.enabled=false`.
+
+<details>
+<summary>Test settings, cache pricing and current defaults</summary>
+
+The [full benchmark](docs/benchmarks.md#agent-benchmark-with-and-without-storage) covers 168 tasks and 467 model calls with PostgreSQL 17. Each model ran three trials per scenario and setting. We used provider counts for ordinary input, cache reads and writes, and output. Estimates include long-context rates and weight all four models equally. Time covers the entire `ChatClient.call()`, including network and tool execution. Changes use unrounded means.
+
+The six-row control used a 512-token preview budget and 2,048-token pages. The local tool text counts above are separate from the provider usage figures.
+
+</details>
 
 ### Source filtering and model behavior
 

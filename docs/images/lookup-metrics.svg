@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="380" viewBox="0 0 640 380" role="img" aria-labelledby="title description">
+  <title id="title">Tracking lookup with compact retrieval</title>
+  <desc id="description">Change from sending the complete manifest. At 300 rows, the bill fell 79.4 percent but the task took 2.22 seconds longer. At 13,650 rows the bill fell 99.76 percent and the task finished 0.80 seconds sooner.</desc>
+  <rect x="1" y="1" width="638" height="378" rx="18" fill="#fff" stroke="#d4e1d8" stroke-width="2"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#19392e">
+    <text x="25" y="39" font-size="26" font-weight="bold">Tracking code lookup</text>
+    <text x="25" y="69" font-size="20" fill="#476253">Change from sending the full manifest</text>
+    <path d="M1 88H639V149H1Z" fill="#eff8ea"/>
+    <path d="M24 221H616M24 295H616" stroke="#d4e1d8" stroke-width="1.5"/>
+    <g text-anchor="middle" font-weight="bold" font-size="22">
+      <text x="309" y="126">300 rows</text>
+      <text x="515" y="126">13,650 rows</text>
+    </g>
+    <g font-size="22" font-weight="bold">
+      <text x="25" y="187">Total tokens</text>
+      <text x="25" y="261">API cost</text>
+      <text x="25" y="343">Elapsed time</text>
+    </g>
+    <g text-anchor="middle" font-weight="bold" font-size="28" fill="#306d20">
+      <text x="309" y="187">−78.5%</text>
+      <text x="515" y="187">−99.51%</text>
+      <text x="309" y="261">−79.4%</text>
+      <text x="515" y="261">−99.76%</text>
+    </g>
+    <g fill="#e1ecdd">
+      <rect x="232" y="199" width="154" height="8" rx="4"/>
+      <rect x="438" y="199" width="154" height="8" rx="4"/>
+      <rect x="232" y="273" width="154" height="8" rx="4"/>
+      <rect x="438" y="273" width="154" height="8" rx="4"/>
+    </g>
+    <g fill="#6db33f">
+      <rect x="232" y="199" width="120.89" height="8" rx="4"/>
+      <rect x="438" y="199" width="153.25" height="8" rx="4"/>
+      <rect x="232" y="273" width="122.28" height="8" rx="4"/>
+      <rect x="438" y="273" width="153.63" height="8" rx="4"/>
+    </g>
+    <g text-anchor="middle" font-weight="bold" font-size="26">
+      <rect x="224" y="312" width="170" height="46" rx="9" fill="#fff0db"/>
+      <rect x="430" y="312" width="170" height="46" rx="9" fill="#e7f6df"/>
+      <text x="309" y="344" fill="#8f450b">+2.22 s</text>
+      <text x="515" y="344" fill="#306d20">−0.80 s</text>
+    </g>
+  </g>
+</svg>

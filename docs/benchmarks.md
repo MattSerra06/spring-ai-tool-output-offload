@@ -1,6 +1,6 @@
 # Performance measurements
 
-[Agent cost and latency](#agent-benchmark-with-and-without-storage) · [Preview size](#choosing-a-retrieval-strategy) · [PostgreSQL search](#postgresql-literal-search) · [Pool and compression](#postgresql-under-load)
+[Agent cost and latency](#agent-benchmark-with-and-without-storage) · [API cost breakdown](#why-stored-lookups-cost-about-the-same) · [Tool text](#how-much-tool-text-reaches-the-model) · [Preview size](#choosing-a-retrieval-strategy) · [PostgreSQL search](#postgresql-literal-search) · [Pool and compression](#postgresql-under-load)
 
 ## PostgreSQL literal search
 
@@ -75,6 +75,22 @@ Each row covers 12 attempts, including incorrect answers. For each scenario, we 
 **When to enable storage.** On six rows, the retrieval tool definitions added 560 input tokens across two calls even though the result stayed inline. If results are always small, disable storage with `spring.ai.tool-result-store.enabled=false`. For a 300-row tracking lookup, Compact cut cost by 79% but added a model turn and took 4.52 s instead of 2.30 s. Across the 96 tasks that stored a manifest, the agent used `grep_tool_result` 52 times and `read_tool_result` 44 times. All 96 returned the exact code.
 
 **At about 1 MiB**, Compact reduced total tokens by 99.51% and estimated cost by 99.76%. Sending the full manifest triggered long-context pricing and an average of 353,944 cache-write tokens per task. Compact was faster in 8 of 12 pairs. Mean time fell from 7.67 to 5.21 s for Astra but rose from 2.62 to 5.52 s for Sol. These tasks required one short lookup. Summarizing a whole document may require many pages.
+
+### Why stored lookups cost about the same
+
+In Compact mode all 36 tracking lookups on stored manifests used three model calls each. At every size, six tasks used grep and six used read. Each model saw only a reference, a short preview and a bounded retrieval result from the manifest.
+
+The table breaks down API charges in USD per 1,000 tracking tasks. For these Compact calls the provider reported zero cache reads and writes. The calculation uses each model's own rates before averaging. We show four decimals here to explain rounding in the README.
+
+| Rows | Input | Output | Total |
+| ---: | ---: | ---: | ---: |
+| 300 | 4.8162 | 0.9843 | 5.8005 |
+| 4,260 | 4.8196 | 0.9930 | 5.8127 |
+| 13,650 | 4.8206 | 0.9683 | 5.7889 |
+
+At 13,650 rows the mean input rose from 1,663.2 to 1,666.4 tokens compared with 300 rows, while output fell from 71.7 to 70.9. The drop in output charges outweighed the small increase in input charges. The difference is about one cent per thousand tasks in this sample. It gives no reason to expect a larger input to cost less.
+
+The 300-row receipt task is a different workload. It required another business tool and a fourth model call, bringing mean usage to 2,497 tokens and projected cost to USD 8.10 per 1,000 tasks.
 
 ### How often was storage faster?
 
@@ -231,6 +247,20 @@ We also ran the processor with repeated single-token strings immediately below, 
 | 3,000 + 3,000 + 2,192 | 8,192 | 0 |
 | 3,000 + 3,000 + 2,193 | 8,193 | 1 |
 | 3,000 + 3,000 + 3,000 | 9,000 | 1 |
+
+### How much tool text reaches the model?
+
+We separately ran the current `ToolResultProcessor` with `ToolResultLimits.defaults()` and an in-memory store. Each run used a serialized manifest from the tracking tasks. We checked that the complete original was saved exactly once, then called `grep_tool_result` with the requested ticket and verified the tracking code in the response.
+
+Each row averages three different manifests. The values are CL100K_BASE estimates for the original text, the serialized preview and one grep response. We counted the complete original separately because the processor can stop counting after the first over-budget window. Totals use unrounded means. Random UUIDs can change the preview count slightly.
+
+| Rows | Original | Preview | Grep | Preview + grep |
+| ---: | ---: | ---: | ---: | ---: |
+| 300 | 7,903 | 125 | 47 | 172 |
+| 4,260 | 111,931 | 128 | 45 | 172 |
+| 13,650 | 358,600 | 127 | 53 | 180 |
+
+The six-row control remained unchanged in all three trials. The 300-row input illustrates the difference between tool text and task usage. The preview plus grep contained about 172 tokens. The remote Compact agent averaged 1,735 tokens for the complete task, including prompts, tool definitions, repeated messages and model output. Those remote runs also allowed the model to choose read instead of grep. The two measurements answer different questions.
 
 ### How much fits in a page?
 

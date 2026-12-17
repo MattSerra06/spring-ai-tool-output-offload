@@ -1,12 +1,18 @@
-# Guide to the code
+# Spring AI Tool Result Store documentation
 
-[Get started](../README.md#quick-start) · [Architecture en français](architecture-spring-ai-2.1.md) · [Operate PostgreSQL](postgresql.md) · [Understand token counting](token-counting.md) · [Compare measurements](benchmarks.md) · [Agent design research](../research/agent-tool-outputs.md)
+[Install a starter](../README.md#quick-start) · [Configure budgets](../README.md#configuration) · [Use read and grep](../README.md#retrieval-tools) · [Build and test](../README.md#build-and-test)
+
+## Guides
+
+- [Spring AI integration](design/spring-ai-integration.md) explains how the advisor, tool manager, MCP callbacks and Spring Boot auto-configuration work together.
+- [Agent harnesses](design/agent-harnesses.md) compares ten implementations and explains the choices behind scoped references, previews and retrieval.
+- [PostgreSQL operations](postgresql.md) covers migrations, privileges, storage, search, expiry and pool diagnostics.
+- [Token counting](token-counting.md) describes the estimator and its memory limits.
+- [Benchmarks](benchmarks.md) reports token usage, estimated cost, latency, accuracy and database load.
+
+## Code guide
 
 Start with [ManualWiringTests](../spring-ai-tool-result-store/src/test/java/example/ManualWiringTests.java) to see the smallest working client. For a full application, follow [ChatClientIntegrationTests](../spring-ai-autoconfigure-tool-result-store/src/test/java/io/github/mattserra06/ai/toolresult/autoconfigure/ChatClientIntegrationTests.java) from the initial prompt to a second tool call that retrieves stored text. The same integration handles ordinary calls and streaming.
-
-## Architecture
-
-![Spring AI tool calling, token budgets and scoped access to local files or PostgreSQL](images/tool-result-architecture.svg)
 
 The [before and after comparison](../README.md#what-the-model-sees) shows the messages that cross the model boundary. The [design choices](../README.md#design-choices) explain which ideas from other agents carry over to a shared Spring application.
 

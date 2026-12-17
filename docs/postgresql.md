@@ -86,6 +86,12 @@ Each instance starts a sweep after initialization and waits `cleanup-interval` a
 
 Each batch commits separately unless the caller already has a transaction on the same data source. Concurrent sweeps can wait on row locks. Reduce the batch size to shorten transactions and monitor dead tuples and autovacuum as expired rows accumulate.
 
+## Validate capacity before deployment
+
+Run the [storage workload](benchmarks.md#postgresql-literal-search) with your expected result sizes, request rate and retention period. Include the network hop between the application and PostgreSQL. Test early, late and missing matches on representative text.
+
+Estimate live rows by multiplying saved results per second by retention in seconds. Measure disk use per row with indexes and TOAST included. Allow extra space for delayed cleanup, dead tuples and WAL. Check pool wait, p95 and p99 latency across several checkpoints and cleanup cycles before choosing a storage policy.
+
 ## Diagnose slow requests
 
 Compare HikariCP acquisition time and pending requests with SQL and commit latency. When the pool fills, sample `pg_stat_activity` wait events. `WALWrite` and `WALSync` can explain why writes hold connections while reads queue. Compare changes in `pg_stat_wal`, `pg_stat_io` and `pg_stat_checkpointer` on [PostgreSQL 17](https://www.postgresql.org/docs/17/monitoring-stats.html) over several checkpoint cycles.
