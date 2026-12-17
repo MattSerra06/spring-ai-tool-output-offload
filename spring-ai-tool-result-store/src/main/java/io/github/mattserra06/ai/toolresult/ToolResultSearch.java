@@ -48,7 +48,7 @@ final class ToolResultSearch {
 		if (next != null) {
 			positions.put(next, scanner.byteOffset());
 		}
-		return fit(matches, next, positions, query.length());
+		return fit(matches, next, positions, query.length(), context);
 	}
 
 	Optional<Page> search(SearchableToolResultStore store, ToolResultKey key, String query, int offset, int length,
@@ -68,7 +68,7 @@ final class ToolResultSearch {
 				excerpts.add(context.excerpt(match.offset(), match.content(), Math.min(prefix, match.offset()),
 						query.length()));
 			}
-			return fit(excerpts, next, Map.of(), query.length());
+			return fit(excerpts, next, Map.of(), query.length(), context);
 		});
 	}
 
@@ -98,15 +98,16 @@ final class ToolResultSearch {
 		return new Page(page.json(), Map.of(), page.tokens());
 	}
 
-	private Page fit(List<Excerpt> matches, Integer next, Map<Integer, Long> positions, int queryLength) {
+	private Page fit(List<Excerpt> matches, Integer next, Map<Integer, Long> positions, int queryLength,
+			GrepContext context) {
 		// A custom estimator may assign fewer tokens to a larger page.
 		int candidateCount = this.text.usesJTokkit() ? initialMatchCount(matches) : matches.size();
 		// Measure the serialized response, including escaped characters. Reduce the
 		// number of matches first, then the excerpt of a single expensive match.
 		while (true) {
 			String json = candidateCount < matches.size()
-					? render(matches.subList(0, candidateCount), matches.get(candidateCount).offset())
-					: render(matches, next);
+					? render(matches.subList(0, candidateCount), matches.get(candidateCount).offset(), context)
+					: render(matches, next, context);
 			int tokens = this.text.count(json);
 			if (tokens <= this.pageTokens) {
 				if (candidateCount < matches.size()) {
@@ -158,9 +159,9 @@ final class ToolResultSearch {
 		return matches.size();
 	}
 
-	private static String render(List<Excerpt> matches, Integer next) {
+	private static String render(List<Excerpt> matches, Integer next, GrepContext context) {
 		var fields = new LinkedHashMap<String, Object>();
-		fields.put("matches", matches);
+		fields.put("matches", context.groupOverlaps(matches));
 		if (next != null) {
 			fields.put("nextOffset", next);
 		}

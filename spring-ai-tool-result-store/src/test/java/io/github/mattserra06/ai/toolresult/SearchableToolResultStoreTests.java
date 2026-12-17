@@ -49,6 +49,24 @@ class SearchableToolResultStoreTests {
 	}
 
 	@Test
+	void groupsOverlappingContextIdenticallyInTheStoreAndScanner() {
+		this.store.context = true;
+		String ref = store("start\n" + "needle item\n".repeat(150));
+		var scanner = this.processor.reader("scope");
+		int offset = 0;
+		for (int i = 0; i < 3; i++) {
+			String input = ToolResultText.JSON.writeValueAsString(
+					Map.of("ref", ref, "query", "needle", "offset", offset, "before", 1, "after", 1, "group", true));
+			String page = this.reader.retrieve(input, true);
+			assertThat(page).isEqualTo(scanner.retrieve(input, true));
+			var result = ToolResultText.JSON.readTree(page);
+			assertThat(result.at("/matches/0/offsets").size()).isGreaterThan(1);
+			offset = result.get("nextOffset").asInt();
+		}
+		assertThat(this.store.searches).isEqualTo(3);
+	}
+
+	@Test
 	void respectsFallbackSelectionAndExpiryEvenAfterAnAcceleratedHit() {
 		String ref = store("{\"value\":\"" + "abc ".repeat(600) + "needle\"}");
 		String input = ToolResultText.JSON.writeValueAsString(Map.of("ref", ref, "query", "needle", "offset", 2400));
@@ -131,6 +149,8 @@ class SearchableToolResultStoreTests {
 
 		private boolean fallback;
 
+		private boolean context;
+
 		@Override
 		public void save(ToolResultKey key, String content, Instant expiry) {
 			this.key = key;
@@ -144,6 +164,16 @@ class SearchableToolResultStoreTests {
 
 		@Override
 		public Optional<List<Match>> search(ToolResultKey key, SearchRequest request) {
+			return search(key, request, 0);
+		}
+
+		@Override
+		public Optional<List<Match>> searchWithContext(ToolResultKey key, SearchRequest request, int precedingChars) {
+			return this.context ? search(key, request, precedingChars)
+					: SearchableToolResultStore.super.searchWithContext(key, request, precedingChars);
+		}
+
+		private Optional<List<Match>> search(ToolResultKey key, SearchRequest request, int prefix) {
 			this.searches++;
 			if (this.fallback || find(key).isEmpty()) {
 				return Optional.empty();
@@ -153,7 +183,7 @@ class SearchableToolResultStoreTests {
 			int pos = this.content.indexOf(request.query(), request.offset());
 			while (pos >= 0 && pos < request.endExclusive() && matches.size() < request.maxMatches()) {
 				int end = Math.min(this.content.length(), pos + request.excerptLength());
-				matches.add(new Match(pos, this.content.substring(pos, end)));
+				matches.add(new Match(pos, this.content.substring(Math.max(0, pos - prefix), end)));
 				pos = this.content.indexOf(request.query(), pos + request.query().length());
 			}
 			return Optional.of(matches);

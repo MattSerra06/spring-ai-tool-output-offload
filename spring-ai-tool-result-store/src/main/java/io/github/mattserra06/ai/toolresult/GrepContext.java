@@ -1,5 +1,9 @@
 package io.github.mattserra06.ai.toolresult;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+
 import com.fasterxml.jackson.annotation.JsonInclude;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.databind.JsonNode;
@@ -9,9 +13,9 @@ import tools.jackson.databind.JsonNode;
  * around the literal. Only this class interprets line breaks, so the two paths produce
  * identical offsets and excerpts.
  */
-record GrepContext(int before, int after, boolean allowEscapedLines) {
+record GrepContext(int before, int after, boolean allowEscapedLines, boolean group) {
 
-	static final GrepContext NONE = new GrepContext(0, 0, false);
+	static final GrepContext NONE = new GrepContext(0, 0, false, false);
 
 	private static final int MAX_LINES = 5;
 
@@ -22,7 +26,11 @@ record GrepContext(int before, int after, boolean allowEscapedLines) {
 	static GrepContext from(JsonNode args) {
 		int before = lines(args.path("before"));
 		int after = lines(args.path("after"));
-		return before == 0 && after == 0 ? NONE : new GrepContext(before, after, true);
+		if (args.hasNonNull("group") && !args.get("group").isBoolean()) {
+			throw new IllegalArgumentException("Expected group to be a boolean");
+		}
+		boolean group = args.path("group").asBoolean(false);
+		return before == 0 && after == 0 ? NONE : new GrepContext(before, after, true, group);
 	}
 
 	private static int lines(JsonNode value) {
@@ -37,7 +45,7 @@ record GrepContext(int before, int after, boolean allowEscapedLines) {
 	}
 
 	GrepContext decoded() {
-		return hasContext() ? new GrepContext(this.before, this.after, false) : NONE;
+		return hasContext() ? new GrepContext(this.before, this.after, false, this.group) : NONE;
 	}
 
 	private boolean hasContext() {
@@ -100,6 +108,46 @@ record GrepContext(int before, int after, boolean allowEscapedLines) {
 			previous--;
 		}
 		return (at - previous) % 2 == 1;
+	}
+
+	// Group only the hits being rendered. A smaller page can split a group at
+	// any hit, even when its excerpt already contains the next literal.
+	List<?> groupOverlaps(List<Excerpt> hits) {
+		if (!this.group || hits.size() < 2) {
+			return hits;
+		}
+		// A later window can include an actual newline and interpret escaped
+		// newlines differently, so its excerpt can start before earlier ones.
+		var sorted = new ArrayList<>(hits);
+		sorted.sort(Comparator.comparingInt(Excerpt::contentOffset));
+		var result = new ArrayList<Object>();
+		for (int i = 0; i < sorted.size();) {
+			Excerpt first = sorted.get(i++);
+			int start = first.contentOffset();
+			int end = start + first.content().length();
+			if (i == sorted.size() || sorted.get(i).contentOffset() >= end) {
+				result.add(first);
+				continue;
+			}
+			var offsets = new ArrayList<Integer>();
+			offsets.add(first.offset());
+			var content = new StringBuilder(first.content());
+			while (i < sorted.size() && sorted.get(i).contentOffset() < end) {
+				Excerpt next = sorted.get(i++);
+				offsets.add(next.offset());
+				int from = next.contentOffset();
+				if (from + next.content().length() > end) {
+					content.append(next.content(), end - from, next.content().length());
+					end = from + next.content().length();
+				}
+			}
+			offsets.sort(null);
+			result.add(new Group(offsets, content.toString(), start));
+		}
+		return result;
+	}
+
+	private record Group(List<Integer> offsets, String content, int contentOffset) {
 	}
 
 	/** The literal offset remains usable by read even when the excerpt starts earlier. */

@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -253,6 +254,80 @@ class ToolResultSearchTests {
 	}
 
 	@Test
+	void groupsOnlyOverlappingLineContextWhenRequested() {
+		String lines = "é🚀\r\nneedle a\r\nshared\r\nneedle b\r\nend";
+		this.store.source = lines + "\r\nother\r\nneedle c";
+		String plain = context(0, 1, 1);
+		assertThat(parse(plain).get("matches").size()).isEqualTo(3);
+		for (String value : new String[] { "false", "null" }) {
+			assertThat(grouped(1, value)).isEqualTo(plain);
+		}
+		var matches = parse(grouped(1, "true")).get("matches");
+		assertThat(matches.size()).isEqualTo(2);
+		var group = matches.get(0);
+		assertThat(group.get("content").asString()).isEqualTo(lines);
+		assertThat(group.get("contentOffset").asInt()).isZero();
+		assertThat(group.at("/offsets/0").asInt()).isEqualTo(lines.indexOf("needle"));
+		assertThat(group.at("/offsets/1").asInt()).isEqualTo(lines.lastIndexOf("needle"));
+		assertThat(matches.get(1)).isEqualTo(parse(plain).at("/matches/2"));
+		for (var offset : group.get("offsets")) {
+			var excerpt = parse(this.reader.call(input(offset.asInt(), "", "")));
+			assertThat(excerpt.get("content").asString()).startsWith("needle");
+		}
+		assertThat(this.store.ranges).isEqualTo(2);
+	}
+
+	@Test
+	void validatesGroupingBeforeOpeningTheStoreAndIgnoresItWithoutContext() {
+		assertThat(grouped(1, "\"true\"")).contains("boolean");
+		assertThat(this.store.loads).isZero();
+		this.store.source = "needle needle";
+		assertThat(grouped(0, "true")).isEqualTo(context(0, 0, 0));
+	}
+
+	@Test
+	void mergesEarlierExcerptsWhenOnlyTheLastWindowContainsARealLineBreak() {
+		String line = "needle\\na\\nb\\nc\\nneedle\\nd\\ne\\nf\\nneedle" + "x".repeat(500);
+		this.store.source = line + "\n";
+		var matches = parse(grouped(1, "true")).get("matches");
+		assertThat(matches.size()).isOne();
+		assertThat(matches.at("/0/content").asString()).isEqualTo(this.store.source);
+		assertThat(matches.at("/0/offsets").size()).isEqualTo(3);
+	}
+
+	@Test
+	void resumesAtTheFirstOmittedHitEvenWhenASingleLiteralExceedsThePage() {
+		for (String query : new String[] { "needle", "🚀".repeat(100) }) {
+			String unit = "é🚀 " + query + " detail\n";
+			String log = unit.repeat(43);
+			this.store.source = ToolResultText.JSON.writeValueAsString(Map.of("log", log));
+			int offset = 0;
+			int hits = 0;
+			boolean grouped = false;
+			do {
+				String request = ToolResultText.JSON.writeValueAsString(Map.of("ref", this.ref, "offset", offset,
+						"pointer", "/log", "query", query, "before", 1, "after", 1, "group", true));
+				var page = parse(this.grep.call(request));
+				for (var match : page.get("matches")) {
+					int start = match.get("contentOffset").asInt();
+					assertThat(log.substring(start)).startsWith(match.get("content").asString());
+					grouped |= match.has("offsets");
+					var offsets = match.has("offsets") ? match.get("offsets").values() : List.of(match.get("offset"));
+					for (var hit : offsets) {
+						assertThat(hit.asInt()).isEqualTo(hits++ * unit.length() + unit.indexOf(query));
+					}
+				}
+				int next = page.path("nextOffset").asInt(-1);
+				assertThat(next == -1 || next > offset).isTrue();
+				offset = next;
+			}
+			while (offset >= 0);
+			assertThat(hits).isEqualTo(43);
+			assertThat(grouped).isEqualTo(query.equals("needle"));
+		}
+	}
+
+	@Test
 	void includesTheMatchingLineAndPreservesTheLiteralOffsetAcrossRefills() {
 		String prefix = "x".repeat(16378) + "\r\n";
 		String lines = "é🚀\r\nsee needle here\r\ndétails";
@@ -370,7 +445,7 @@ class ToolResultSearchTests {
 	void triesAllMatchesWhenALargePrefixCompressesWell() throws IOException {
 		String source = ("hit" + " ".repeat(600)).repeat(19);
 		var scanner = new ToolResultScanner(new StringReader(source), 0, 0);
-		var context = new GrepContext(1, 1, false);
+		var context = new GrepContext(1, 1, false, false);
 		scanner.retainPrefix(context.prefixLength());
 		var page = new ToolResultSearch(TEXT, 1024, source.length()).search(scanner, "hit", context);
 		var json = ToolResultText.JSON.readTree(page.json());
@@ -420,6 +495,12 @@ class ToolResultSearchTests {
 		}
 		while (offset >= 0);
 		assertThat(count).isEqualTo(23);
+	}
+
+	private String grouped(int lines, String group) {
+		return this.grep.call("""
+				{"ref":"%s","query":"needle","before":%d,"after":%d,"group":%s}
+				""".formatted(this.ref, lines, lines, group));
 	}
 
 	private String context(int offset, int before, int after) {

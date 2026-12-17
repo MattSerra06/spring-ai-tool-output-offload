@@ -21,6 +21,7 @@ final class GrepToolResultCallback implements ToolCallback {
 				  "offset":{"type":"integer","minimum":0,"description":"UTF-16 position"},
 				  "before":{"type":"integer","minimum":0,"maximum":5},
 				  "after":{"type":"integer","minimum":0,"maximum":5},
+				  "group":{"type":"boolean","description":"Merge overlapping line context and list hit offsets"},
 				  "pointer":{"type":"string","maxLength":4096,"description":"JSON Pointer. Omit for text."}
 				},"required":["ref","query"],"additionalProperties":false}
 				""")
