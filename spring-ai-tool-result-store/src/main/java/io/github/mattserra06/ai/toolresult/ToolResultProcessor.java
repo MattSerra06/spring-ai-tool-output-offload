@@ -154,6 +154,7 @@ public final class ToolResultProcessor {
 		var pages = new ArrayList<Candidate>();
 		long total = 0;
 		boolean oversizedPage = false;
+		Candidate previous = null;
 		for (int i = 0; i < parts.size(); i++) {
 			if (parts.get(i) instanceof ToolResultPart part && part.content().size() == 1
 					&& part.content().getFirst() instanceof TextPart value) {
@@ -161,15 +162,27 @@ public final class ToolResultProcessor {
 						|| GrepToolResultCallback.NAME.equals(part.name());
 				// A partial count always triggers replacement. Its contribution
 				// is removed before allocating the remaining batch budget.
-				var estimate = page ? reader.estimatePage(value.text(), this.text)
-						: this.text.estimate(value.text(), this.limits.maxResultTokens());
+				ToolResultTokenCounter.Estimate estimate;
+				if (page) {
+					estimate = reader.estimatePage(value.text(), this.text);
+				}
+				else if (previous != null
+						&& this.text.canReuse(previous.estimate(), previous.value().text(), value.text())) {
+					estimate = previous.estimate();
+				}
+				else {
+					estimate = this.text.estimate(value.text(), this.limits.maxResultTokens());
+				}
 				var item = new Candidate(i, part, value, estimate);
 				total += item.tokens();
 				if (page) {
 					oversizedPage |= item.tokens() > this.limits.pageTokens();
 					pages.add(item);
+					continue;
 				}
-				else if (item.tokens() > this.limits.maxResultTokens()) {
+				// Reuse only the estimate, never a stored result or a retrieval page.
+				previous = item;
+				if (item.tokens() > this.limits.maxResultTokens()) {
 					required.add(item);
 				}
 				else {

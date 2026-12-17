@@ -33,12 +33,20 @@ final class ToolResultText {
 		this.counter = new ToolResultTokenCounter(estimator);
 	}
 
+	boolean usesJTokkit() {
+		return this.counter.usesJTokkit();
+	}
+
 	int count(String text) {
 		return this.counter.count(text);
 	}
 
 	ToolResultTokenCounter.Estimate estimate(String text, int limit) {
 		return this.counter.estimate(text, limit);
+	}
+
+	boolean canReuse(ToolResultTokenCounter.Estimate estimate, String original, String next) {
+		return this.counter.canReuse(estimate, original, next);
 	}
 
 	Measured measure(String value) {

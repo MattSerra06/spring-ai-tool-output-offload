@@ -139,6 +139,41 @@ class ToolResultProcessorTests {
 	}
 
 	@Test
+	void sharedPrefixesStillHaveIndependentReferencesPreviewsAndStoredValues() {
+		var store = new FileSystemToolResultStore(this.directory);
+		var processor = new ToolResultProcessor(store, ESTIMATOR, LIMITS);
+		var reader = processor.reader("scope");
+		String first = " x".repeat(ToolResultTokenCounter.WINDOW / 2 - 1) + "a";
+		String prefix = first + "🚀";
+		var tails = List.of(" tail one", " tail two", " tail three");
+		var inputs = List.of(prefix + tails.get(0), prefix + tails.get(1), first + "b" + tails.get(2));
+		var rows = texts(processor.process(prompt(reader), batch(inputs.toArray(String[]::new))));
+		for (int i = 0; i < inputs.size(); i++) {
+			var preview = ToolResultText.JSON.readTree(rows.get(i));
+			var ref = UUID.fromString(preview.get("ref").asString());
+			assertThat(store.find(reader.key(ref))).contains(inputs.get(i));
+			assertThat(preview.get("preview").asString()).endsWith(tails.get(i));
+			assertThat(preview.get("countedChars").asInt()).isEqualTo(i == 2 ? first.length() + 1 : first.length());
+		}
+	}
+
+	@Test
+	void measuresRepeatedResultsIndividuallyWithACustomEstimator() {
+		var estimator = new JTokkitTokenCountEstimator() {
+			private int calls;
+
+			@Override
+			public int estimate(String text) {
+				return text.equals("same") ? ++this.calls * 250 : super.estimate(text);
+			}
+		};
+		var processor = new ToolResultProcessor(new FileSystemToolResultStore(this.directory), estimator, LIMITS);
+		var rows = texts(processor.process(prompt(processor.reader("a")), batch("same", "same")));
+		assertThat(rows.getFirst()).isEqualTo("same");
+		assertThat(rows.getLast()).contains("read_tool_result");
+	}
+
+	@Test
 	void preservesLongResultsThatFitAndGivesFullEstimatesAfterTheLastWindow() {
 		String first = " x".repeat(ToolResultTokenCounter.WINDOW / 2);
 		int limit = ESTIMATOR.estimate(first) + 1;

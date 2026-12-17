@@ -29,6 +29,26 @@ class ToolResultTokenCounterTests {
 	}
 
 	@Test
+	void reusesOnlyMatchingCompleteInputsOrMatchingWindowBoundaries() {
+		String first = " x".repeat(ToolResultTokenCounter.WINDOW / 2 - 1) + "a";
+		String input = first + "🚀 one";
+		var full = this.text.estimate(first, 400);
+		assertThat(this.text.canReuse(full, first, new String(first))).isTrue();
+		assertThat(this.text.canReuse(full, first, input)).isFalse();
+
+		String oneLeft = first + "ab";
+		var shortTail = this.text.estimate(oneLeft, 400);
+		assertThat(shortTail.countedChars()).isEqualTo(oneLeft.length() - 1);
+		assertThat(this.text.canReuse(shortTail, oneLeft, new String(oneLeft))).isTrue();
+
+		var partial = this.text.estimate(input, 400);
+		assertThat(this.text.canReuse(partial, input, first + "🚀 two")).isTrue();
+		assertThat(this.text.canReuse(partial, input, first + "b two")).isFalse();
+		assertThat(this.text.canReuse(partial, input, first + "\uD83D")).isFalse();
+		assertThat(this.text.canReuse(partial, input, first)).isFalse();
+	}
+
+	@Test
 	void handlesReservedLiteralsInLaterWindows() {
 		String first = "x".repeat(ToolResultTokenCounter.WINDOW);
 		String second = "🚀<|endoftext|>東京";

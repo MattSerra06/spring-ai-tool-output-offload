@@ -17,13 +17,30 @@ final class ToolResultTokenCounter {
 		this.estimator = estimator;
 	}
 
+	boolean usesJTokkit() {
+		return this.estimator.getClass() == JTokkitTokenCountEstimator.class;
+	}
+
+	boolean canReuse(Estimate estimate, String original, String next) {
+		if (!usesJTokkit()) {
+			return false;
+		}
+		int counted = estimate.countedChars();
+		if (original.length() - counted < 2) {
+			return original.equals(next);
+		}
+		// Compare only the measured prefix and two more units. A final window
+		// shortened for a surrogate pair depends on both units after the cut.
+		return next.regionMatches(0, original, 0, counted + 2);
+	}
+
 	int count(String text) {
 		return estimate(text, Integer.MAX_VALUE).tokens();
 	}
 
 	Estimate estimate(String text, int limit) {
 		// Subclasses may use non-additive estimates and need the entire input.
-		if (text.length() <= WINDOW || this.estimator.getClass() != JTokkitTokenCountEstimator.class) {
+		if (text.length() <= WINDOW || !usesJTokkit()) {
 			return new Estimate(countSpan(text), text.length());
 		}
 		long tokens = 0;
