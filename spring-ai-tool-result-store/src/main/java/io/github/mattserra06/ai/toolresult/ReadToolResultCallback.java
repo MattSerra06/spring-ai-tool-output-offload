@@ -36,14 +36,14 @@ final class ReadToolResultCallback implements ToolCallback {
 
 	private static final ToolDefinition DEFINITION = ToolDefinition.builder()
 		.name(NAME)
-		.description("Read a passage from a saved result at an offset (default 0) or the next literal match. "
-				+ "Resume at nextOffset. Repeat the query only if no content was returned.")
+		.description("Read a passage at an offset (default 0) or the next literal match. "
+				+ "Resume at nextOffset with the same pointer. Repeat query only on empty pages.")
 		.inputSchema("""
 				{"type":"object","properties":{
 				  "ref":{"type":"string","description":"Saved result reference"},
 				  "offset":{"type":"integer","minimum":0,"description":"UTF-16 position"},
 				  "query":{"type":"string","maxLength":1024,"description":"Case-sensitive literal"},
-				  "pointer":{"type":"string","maxLength":4096,"description":"JSON Pointer to subtree"}
+				  "pointer":{"type":"string","maxLength":4096,"description":"JSON Pointer. Omit for text."}
 				},"required":["ref"],"additionalProperties":false}
 				""")
 		.build();
@@ -178,7 +178,11 @@ final class ReadToolResultCallback implements ToolCallback {
 					var result = search.search(searchable, key, request.query(), request.offset(), length,
 							request.grep(), request.context());
 					if (result.isPresent()) {
-						return rememberPage(key, result.get());
+						// A completed native search guarantees one byte per UTF-16 unit,
+						// even on a miss. Never infer this from a scanned prefix.
+						this.checkpoints.rememberAscii(key);
+						var page = result.get();
+						return measuredPage(page.json(), page.tokens());
 					}
 				}
 			}
@@ -191,9 +195,12 @@ final class ReadToolResultCallback implements ToolCallback {
 
 	private String scanRaw(ToolResultKey key, Retrieval request) throws IOException {
 		int offset = request.offset();
-		var origin = this.checkpoints.floor(key, Math.max(0, offset - request.context().prefixLength()));
+		int start = Math.max(0, offset - request.context().prefixLength());
+		boolean ascii = this.checkpoints.isAscii(key, offset);
+		var origin = ascii ? new ToolResultCheckpoints.Checkpoint(key, start, start)
+				: this.checkpoints.floor(key, start);
 		if (request.query().isEmpty() && origin.offset() == offset) {
-			return readPage(key, offset, origin.byteOffset());
+			return readPage(key, offset, origin.byteOffset(), ascii);
 		}
 		try (var stream = this.store.openStream(key, origin.byteOffset()).orElse(null)) {
 			if (stream == null) {
@@ -220,7 +227,10 @@ final class ReadToolResultCallback implements ToolCallback {
 			if (value.codePoints().anyMatch(c -> c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE)) {
 				return ToolResultText.error("Invalid Unicode in selected value");
 			}
-			return scan(key, new ToolResultScanner(new StringReader(value), 0, 0), request, false);
+			// Jackson already resolved escapes in a selected string. A literal
+			// backslash followed by n in that value is part of the text.
+			var selection = selected.isString() ? request.decoded() : request;
+			return scan(key, new ToolResultScanner(new StringReader(value), 0, 0), selection, false);
 		}
 		catch (JacksonIOException ex) {
 			return unavailable(ex);
@@ -267,19 +277,19 @@ final class ReadToolResultCallback implements ToolCallback {
 		return measuredPage(page.json(), page.tokens());
 	}
 
-	private String readPage(ToolResultKey key, int offset, long byteOffset) {
+	private String readPage(ToolResultKey key, int offset, long byteOffset, boolean ascii) {
 		// The renderer considers at most four UTF-16 units per budget token.
 		// Three bytes per unit plus one code point of lookahead keeps a partial
 		// trailing UTF-8 sequence outside the visible part of the window.
-		int limit = (int) Math.min(Integer.MAX_VALUE, 12L * this.pageTokens + 4);
+		int limit = (int) Math.min(Integer.MAX_VALUE, ascii ? 4L * this.pageTokens + 2 : 12L * this.pageTokens + 4);
 		byte[] bytes = this.store.read(key, byteOffset, limit).orElse(null);
 		if (bytes == null) {
 			return ToolResultText.error("Unknown or expired reference");
 		}
 		String window = new String(bytes, StandardCharsets.UTF_8);
 		var page = this.text.renderPage(window, offset, this.pageTokens);
-		if (page.consumed() > 0) {
-			int consumedBytes = window.substring(0, page.consumed()).getBytes(StandardCharsets.UTF_8).length;
+		if (!ascii && page.consumed() > 0) {
+			long consumedBytes = ToolResultScanner.utf8Length(window, 0, page.consumed());
 			this.checkpoints.remember(key, offset + page.consumed(), byteOffset + consumedBytes);
 		}
 		return measuredPage(page.json(), page.tokens());
@@ -306,6 +316,12 @@ final class ReadToolResultCallback implements ToolCallback {
 	}
 
 	private record Retrieval(int offset, String pointer, String query, boolean grep, GrepContext context) {
+
+		Retrieval decoded() {
+			return this.context == GrepContext.NONE ? this
+					: new Retrieval(this.offset, this.pointer, this.query, this.grep, this.context.decoded());
+		}
+
 	}
 
 	private record PageMeasurement(WeakReference<String> json, int tokens) {

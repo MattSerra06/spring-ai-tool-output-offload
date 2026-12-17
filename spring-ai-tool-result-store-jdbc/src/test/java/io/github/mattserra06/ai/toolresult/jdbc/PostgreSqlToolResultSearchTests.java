@@ -25,14 +25,14 @@ class PostgreSqlToolResultSearchTests {
 
 	private static final Instant EXPIRY = Instant.ofEpochMilli(Long.MAX_VALUE);
 
-	private static final long NOW = EXPIRY.toEpochMilli() - 1;
+	private static final Clock NOW = Clock.fixed(EXPIRY.minusMillis(1), ZoneOffset.UTC);
 
 	@Test
 	void skipsOtherDatabasesBeforeExecutingSql() {
 		var jdbc = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID(), "sa", ""));
 		var request = new SearchRequest("a", 0, SIZE, SIZE, 20, 96);
 		var key = ToolResultKey.of("user/a", UUID.randomUUID());
-		assertThat(PostgreSqlToolResultSearch.search(jdbc, key, request, NOW)).isEmpty();
+		assertThat(PostgreSqlToolResultSearch.search(jdbc, key, request, NOW, 0)).isEmpty();
 	}
 
 	@Test
@@ -41,7 +41,7 @@ class PostgreSqlToolResultSearchTests {
 		var source = new DriverManagerDataSource(System.getenv("TOOL_RESULTS_TEST_POSTGRES_URL"),
 				System.getenv("TOOL_RESULTS_TEST_POSTGRES_USER"), System.getenv("TOOL_RESULTS_TEST_POSTGRES_PASSWORD"));
 		var jdbc = new JdbcTemplate(source);
-		var store = new JdbcToolResultStore(jdbc, Clock.fixed(Instant.ofEpochMilli(NOW), ZoneOffset.UTC));
+		var store = new JdbcToolResultStore(jdbc, NOW);
 		new TransactionTemplate(new JdbcTransactionManager(source)).executeWithoutResult(status -> {
 			// A temporary table isolates both the rows and the TOAST storage settings.
 			jdbc.execute("""
@@ -64,8 +64,9 @@ class PostgreSqlToolResultSearchTests {
 		var key = ToolResultKey.of("user/a", ref);
 		store.save(key, "a".repeat(SIZE), EXPIRY);
 		var request = new SearchRequest("a", 0, SIZE, SIZE, 20, 96);
-		assertThat(PostgreSqlToolResultSearch.search(jdbc, ToolResultKey.of("user/b", ref), request, NOW)).isEmpty();
-		assertThat(PostgreSqlToolResultSearch.search(jdbc, key, request, EXPIRY.toEpochMilli())).isEmpty();
+		assertThat(PostgreSqlToolResultSearch.search(jdbc, ToolResultKey.of("user/b", ref), request, NOW, 0)).isEmpty();
+		assertThat(PostgreSqlToolResultSearch.search(jdbc, key, request, Clock.fixed(EXPIRY, ZoneOffset.UTC), 0))
+			.isEmpty();
 		var unicode = ToolResultKey.of("user/a", UUID.randomUUID());
 		store.save(unicode, "é🚀" + "a".repeat(SIZE - 3), EXPIRY);
 		assertThat(store.search(unicode, request)).isEmpty();
@@ -87,7 +88,7 @@ class PostgreSqlToolResultSearchTests {
 		var before = new SearchRequest("a\u0000b", start, SIZE, 16383, 20, 4);
 		assertThat(store.search(key, before)).contains(List.of());
 		var fromZero = new SearchRequest("xx", 0, SIZE, SIZE, 2, 3);
-		assertThat(PostgreSqlToolResultSearch.search(jdbc, key, fromZero, NOW))
+		assertThat(PostgreSqlToolResultSearch.search(jdbc, key, fromZero, NOW, 0))
 			.contains(List.of(new Match(0, "xxx"), new Match(2, "xxx")));
 		var tail = new SearchRequest("aa", 0, SIZE, SIZE, 20, 96);
 		assertThat(store.search(key, tail)).contains(List.of(new Match(SIZE - 4, "aaaa"), new Match(SIZE - 2, "aa")));
@@ -98,6 +99,10 @@ class PostgreSqlToolResultSearchTests {
 			.contains(List.of(new Match(SIZE - 4, "xxaaaa"), new Match(SIZE - 2, "aaaa")));
 		assertThat(store.searchWithContext(key, exact, Integer.MAX_VALUE)).isEmpty();
 		assertThat(store.searchWithContext(key, exact, -1)).isEmpty();
+		var late = new SearchRequest("aa", SIZE - 1024, SIZE, 1024, 20, 96);
+		assertThat(store.search(key, late)).isEqualTo(store.search(key, tail));
+		var miss = new SearchRequest("missing", SIZE - 1024, SIZE, 1024, 20, 96);
+		assertThat(store.search(key, miss)).contains(List.of());
 		jdbc.setMaxRows(1);
 		assertThat(store.search(key, tail)).isEmpty();
 	}

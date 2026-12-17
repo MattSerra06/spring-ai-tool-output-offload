@@ -1,6 +1,7 @@
 package io.github.mattserra06.ai.toolresult.jdbc;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -45,11 +46,7 @@ final class PostgreSqlToolResultSearch {
 	private PostgreSqlToolResultSearch() {
 	}
 
-	static Optional<List<Match>> search(JdbcTemplate jdbc, ToolResultKey key, SearchRequest request, long nowMillis) {
-		return search(jdbc, key, request, nowMillis, 0);
-	}
-
-	static Optional<List<Match>> search(JdbcTemplate jdbc, ToolResultKey key, SearchRequest request, long nowMillis,
+	static Optional<List<Match>> search(JdbcTemplate jdbc, ToolResultKey key, SearchRequest request, Clock clock,
 			int precedingChars) {
 		return jdbc.execute((ConnectionCallback<Optional<List<Match>>>) connection -> {
 			if (!"PostgreSQL".equals(connection.getMetaData().getDatabaseProductName())) {
@@ -65,7 +62,7 @@ final class PostgreSqlToolResultSearch {
 				statement.setBytes(1, request.query().getBytes(StandardCharsets.UTF_8));
 				statement.setInt(2, request.endExclusive());
 				statement.setString(3, key.value());
-				statement.setLong(4, nowMillis);
+				statement.setLong(4, clock.millis());
 				statement.setInt(5, request.resultLength());
 				statement.setInt(6, request.offset());
 				statement.setInt(7, request.maxMatches());

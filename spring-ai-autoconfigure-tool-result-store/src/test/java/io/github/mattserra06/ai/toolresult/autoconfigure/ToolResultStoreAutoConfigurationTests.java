@@ -9,6 +9,8 @@ import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import org.springframework.ai.chat.client.advisor.ToolCallingAdvisor;
 import org.springframework.ai.model.tool.DefaultToolCallingManager;
@@ -26,6 +28,7 @@ import io.github.mattserra06.ai.toolresult.FileSystemToolResultStore;
 import io.github.mattserra06.ai.toolresult.ToolResultAdvisor;
 import io.github.mattserra06.ai.toolresult.ToolResultKey;
 import io.github.mattserra06.ai.toolresult.ToolResultLimits;
+import io.github.mattserra06.ai.toolresult.ToolResultProcessor;
 import io.github.mattserra06.ai.toolresult.ToolResultStore;
 import io.github.mattserra06.ai.toolresult.jdbc.JdbcToolResultStore;
 
@@ -73,12 +76,43 @@ class ToolResultStoreAutoConfigurationTests {
 			});
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "6000, 6000, 2048", "1024, 1024, 1024", "12000, 8192, 2048" })
+	void derivesDefaultResultAndPageBudgetsWhenOnlyTheBatchIsConfigured(int batch, int result, int page) {
+		context().withPropertyValues("spring.ai.tool-result-store.max-batch-tokens=" + batch).run(ctx -> {
+			var limits = ctx.getBean(ToolResultStoreProperties.class).limits();
+			assertThat(limits.maxBatchTokens()).isEqualTo(batch);
+			assertThat(limits.maxResultTokens()).isEqualTo(result);
+			assertThat(limits.pageTokens()).isEqualTo(page);
+		});
+	}
+
+	@Test
+	void rejectsAnExplicitResultLimitAboveTheBatchLimitEvenWhenItEqualsTheDefault() {
+		context()
+			.withPropertyValues("spring.ai.tool-result-store.max-result-tokens=8192",
+					"spring.ai.tool-result-store.max-batch-tokens=6000")
+			.run(ctx -> {
+				assertThat(ctx).hasFailed();
+				assertThat(ctx.getStartupFailure()).hasRootCauseMessage("max-batch-tokens must cover one result");
+			});
+	}
+
 	@Test
 	void allowsALargerPreviewWithoutChangingThePageBudget() {
 		context().withPropertyValues("spring.ai.tool-result-store.preview-tokens=512").run(ctx -> {
 			var limits = ctx.getBean(ToolResultStoreProperties.class).limits();
 			assertThat(limits.previewTokens()).isEqualTo(512);
 			assertThat(limits.pageTokens()).isEqualTo(2048);
+		});
+	}
+
+	@Test
+	void canDelegateCleanupToAnotherInstanceWithoutDisablingTheStore() {
+		context().withPropertyValues("spring.ai.tool-result-store.cleanup-enabled=false").run(ctx -> {
+			assertThat(ctx).hasSingleBean(ToolResultStore.class)
+				.hasSingleBean(ToolResultProcessor.class)
+				.doesNotHaveBean(ToolResultStoreAutoConfiguration.Cleanup.class);
 		});
 	}
 

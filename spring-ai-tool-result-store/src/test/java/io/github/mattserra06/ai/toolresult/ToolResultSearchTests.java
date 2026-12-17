@@ -10,6 +10,10 @@ import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.tokenizer.JTokkitTokenCountEstimator;
@@ -260,6 +264,11 @@ class ToolResultSearchTests {
 		assertThat(hit.get("offset").asInt()).isEqualTo(offset);
 		assertThat(hit.get("contentOffset").asInt()).isEqualTo(prefix.length());
 		assertThat(hit.get("content").asString()).isEqualTo(lines);
+		int loads = this.store.loads;
+		var excerpt = parse(this.reader.call(input(prefix.length(), "", "")));
+		assertThat(excerpt.get("content").asString()).startsWith(lines);
+		assertThat(this.store.loads).isEqualTo(loads);
+		assertThat(this.store.ranges).isOne();
 		assertThat(parse(this.reader.call(input(offset, "", ""))).get("content").asString()).startsWith("needle");
 		assertThat(parse(context(offset, 0, 1)).at("/matches/0/content").asString())
 			.isEqualTo("see needle here\r\ndétails");
@@ -289,6 +298,30 @@ class ToolResultSearchTests {
 		assertThat(parse(context(0, 0, 1)).at("/matches/0/content").asString()).isEqualTo("needle\\r\\nnext");
 		this.store.source = ToolResultText.JSON.writeValueAsString("start\nneedle\npath\\r\nlast");
 		assertThat(parse(context(0, 0, 1)).at("/matches/0/content").asString()).isEqualTo("needle\\npath\\\\r");
+	}
+
+	@Test
+	void keepsLiteralBackslashesInDecodedJsonText() {
+		String path = "C:\\new\\name needle";
+		this.store.source = ToolResultText.JSON
+			.writeValueAsString(Map.of("data", Map.of("path", path), "other", "private"));
+		String request = ToolResultText.JSON
+			.writeValueAsString(Map.of("ref", this.ref, "query", "needle", "pointer", "/data/path", "after", 1));
+		var hit = parse(this.grep.call(request)).at("/matches/0");
+		assertThat(hit.get("content").asString()).isEqualTo(path);
+		assertThat(hit.get("contentOffset").asInt()).isZero();
+	}
+
+	@Test
+	void removesExpensiveContextBeforeSplittingALiteralThatFits() {
+		String query = "界".repeat(100);
+		this.store.source = "🚀".repeat(256) + "\n" + query + "\n" + "🚀".repeat(256);
+		String request = ToolResultText.JSON
+			.writeValueAsString(Map.of("ref", this.ref, "query", query, "before", 1, "after", 1));
+		var hit = parse(this.grep.call(request)).at("/matches/0");
+		assertThat(hit.get("content").asString()).isEqualTo(query);
+		assertThat(hit.get("contentOffset").asInt()).isEqualTo(513);
+		assertThat(parse(this.reader.call(input(513, "", ""))).get("content").asString()).startsWith("界");
 	}
 
 	@Test
@@ -347,6 +380,43 @@ class ToolResultSearchTests {
 	private String input(int offset, String query, String pointer) {
 		return ToolResultText.JSON
 			.writeValueAsString(Map.of("ref", this.ref, "offset", offset, "query", query, "pointer", pointer));
+	}
+
+	@Test
+	void aBlockedSearchDoesNotSerializeOtherSearchesOnTheSameReader() throws Exception {
+		var first = new AtomicBoolean(true);
+		var entered = new CountDownLatch(1);
+		var release = new CountDownLatch(1);
+		var shared = new TrackingStore() {
+			@Override
+			public Optional<String> find(ToolResultKey key) {
+				if (first.getAndSet(false)) {
+					entered.countDown();
+					try {
+						assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+					}
+					catch (InterruptedException ex) {
+						Thread.currentThread().interrupt();
+						throw new AssertionError(ex);
+					}
+				}
+				return Optional.of("line\nneedle\nnext");
+			}
+		};
+		var search = new GrepToolResultCallback(new ReadToolResultCallback("scope", shared, TEXT, 128));
+		String request = contextInput(0, 1, 1);
+		try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+			var blocked = workers.submit(() -> search.call(request));
+			try {
+				assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+				var parallel = workers.submit(() -> search.call(request));
+				assertThat(parallel.get(5, TimeUnit.SECONDS)).contains("needle", "next");
+			}
+			finally {
+				release.countDown();
+			}
+			assertThat(blocked.get(5, TimeUnit.SECONDS)).contains("needle", "next");
+		}
 	}
 
 	private static class TrackingStore implements ToolResultStore {

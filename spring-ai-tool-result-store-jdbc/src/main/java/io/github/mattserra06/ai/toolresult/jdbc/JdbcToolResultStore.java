@@ -131,9 +131,11 @@ public final class JdbcToolResultStore implements SearchableToolResultStore {
 
 	@Override
 	public Optional<String> find(ToolResultKey key) {
-		return execute(() -> this.jdbc
-			.query("SELECT CONTENT FROM AI_TOOL_RESULT WHERE RESULT_KEY = ? AND EXPIRES_AT > ?",
-					(rs, row) -> new String(rs.getBytes(1), StandardCharsets.UTF_8), key.value(), this.clock.millis())
+		return executeRead(() -> this.jdbc
+			.query("SELECT CONTENT FROM AI_TOOL_RESULT WHERE RESULT_KEY = ? AND EXPIRES_AT > ?", statement -> {
+				statement.setString(1, key.value());
+				statement.setLong(2, this.clock.millis());
+			}, (rs, row) -> new String(rs.getBytes(1), StandardCharsets.UTF_8))
 			.stream()
 			.findFirst());
 	}
@@ -145,15 +147,20 @@ public final class JdbcToolResultStore implements SearchableToolResultStore {
 		// cannot reach the end of that range, even before its size limit.
 		int start = (int) Math.min(Integer.MAX_VALUE, offset + 1);
 		int count = Math.min(length, Integer.MAX_VALUE - start);
-		return execute(() -> this.jdbc
+		return executeRead(() -> this.jdbc
 			.query("SELECT SUBSTRING(CONTENT FROM ? FOR ?) FROM AI_TOOL_RESULT WHERE RESULT_KEY = ? AND EXPIRES_AT > ?",
-					(rs, row) -> rs.getBytes(1), start, count, key.value(), this.clock.millis())
+					statement -> {
+						statement.setInt(1, start);
+						statement.setInt(2, count);
+						statement.setString(3, key.value());
+						statement.setLong(4, this.clock.millis());
+					}, (rs, row) -> rs.getBytes(1))
 			.stream()
 			.findFirst());
 	}
 
 	/**
-	 * Search eligible raw results with PostgreSQL bytea operations. For small windows,
+	 * Search eligible raw results with PostgreSQL bytea operations. For small results,
 	 * compressed or multibyte data and other databases, the caller resumes with
 	 * {@link #openStream(ToolResultKey, long)}.
 	 */
@@ -164,17 +171,18 @@ public final class JdbcToolResultStore implements SearchableToolResultStore {
 
 	@Override
 	public Optional<List<Match>> searchWithContext(ToolResultKey key, SearchRequest request, int precedingChars) {
-		// A short result fits in one ordinary read. Bound the work of the recursive
-		// query independently of application overrides and avoid long bytea needles.
-		if (!this.nativeSearch || request.resultLength() - request.offset() <= INITIAL_CHUNK_SIZE
+		// A short result fits in one ordinary read. A short suffix of a large
+		// result can still require a long seek without a byte checkpoint.
+		// Bound the recursive query independently of application overrides.
+		if (!this.nativeSearch || request.resultLength() <= INITIAL_CHUNK_SIZE
 				|| request.maxScanChars() > 4 * 1024 * 1024 || request.query().length() > 32
 				|| request.maxMatches() > 20 || precedingChars < 0
 				|| precedingChars > INITIAL_CHUNK_SIZE - request.excerptLength()
 				|| !StandardCharsets.UTF_8.newEncoder().canEncode(request.query())) {
 			return Optional.empty();
 		}
-		return execute(
-				() -> PostgreSqlToolResultSearch.search(this.jdbc, key, request, this.clock.millis(), precedingChars));
+		return executeRead(
+				() -> PostgreSqlToolResultSearch.search(this.jdbc, key, request, this.clock, precedingChars));
 	}
 
 	@Override
@@ -199,6 +207,17 @@ public final class JdbcToolResultStore implements SearchableToolResultStore {
 				break;
 			}
 		}
+	}
+
+	// Bind the expiration cutoff after waiting for a connection from the pool.
+	// A standalone SELECT needs only JdbcTemplate's normal connection lifecycle.
+	// Keep savepoint protection when participating in the caller's transaction.
+	private <T> T executeRead(Supplier<T> operation) {
+		if (TransactionSynchronizationManager.isActualTransactionActive()
+				|| TransactionSynchronizationManager.isSynchronizationActive()) {
+			return execute(operation);
+		}
+		return operation.get();
 	}
 
 	private <T> T execute(Supplier<T> operation) {

@@ -11,8 +11,9 @@ final class GrepToolResultCallback implements ToolCallback {
 
 	private static final ToolDefinition DEFINITION = ToolDefinition.builder()
 		.name(NAME)
-		.description("Find literal matches with offsets and short excerpts. " + "Set before/after for adjacent lines. "
-				+ "Resume with nextOffset even on empty pages. Keep query and pointer.")
+		.description("Find literal matches. offset marks the hit, contentOffset the start of the excerpt. "
+				+ "Set before/after for adjacent lines. "
+				+ "Resume at nextOffset even on empty pages. Keep other arguments.")
 		.inputSchema("""
 				{"type":"object","properties":{
 				  "ref":{"type":"string","description":"Saved result reference"},
@@ -20,7 +21,7 @@ final class GrepToolResultCallback implements ToolCallback {
 				  "offset":{"type":"integer","minimum":0,"description":"UTF-16 position"},
 				  "before":{"type":"integer","minimum":0,"maximum":5},
 				  "after":{"type":"integer","minimum":0,"maximum":5},
-				  "pointer":{"type":"string","maxLength":4096,"description":"JSON Pointer to subtree"}
+				  "pointer":{"type":"string","maxLength":4096,"description":"JSON Pointer. Omit for text."}
 				},"required":["ref","query"],"additionalProperties":false}
 				""")
 		.build();

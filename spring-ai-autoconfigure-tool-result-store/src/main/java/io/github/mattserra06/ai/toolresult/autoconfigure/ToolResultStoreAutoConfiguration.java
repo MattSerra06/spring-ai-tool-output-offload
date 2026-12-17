@@ -81,6 +81,8 @@ public class ToolResultStoreAutoConfiguration {
 	}
 
 	@Bean(destroyMethod = "close")
+	@ConditionalOnBooleanProperty(prefix = ToolResultStoreProperties.PREFIX, name = "cleanup-enabled",
+			matchIfMissing = true)
 	Cleanup toolResultCleanup(ToolResultStore store, ToolResultStoreProperties properties) {
 		long delay = properties.cleanupInterval().toMillis();
 		Assert.isTrue(delay > 0, "cleanup-interval must be at least 1ms");

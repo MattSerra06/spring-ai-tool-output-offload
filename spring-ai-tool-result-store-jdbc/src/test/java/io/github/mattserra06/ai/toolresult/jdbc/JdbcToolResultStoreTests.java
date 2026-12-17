@@ -21,6 +21,7 @@ import org.springframework.core.io.DefaultResourceLoader;
 import org.springframework.core.io.Resource;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.PreparedStatementSetter;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
@@ -34,8 +35,31 @@ import io.github.mattserra06.ai.toolresult.ToolResultKey;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class JdbcToolResultStoreTests {
+
+	@Test
+	void checksExpirationAfterBorrowingTheConnection() {
+		var clock = mock(Clock.class);
+		var source = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1", "sa", "") {
+			@Override
+			public Connection getConnection() throws SQLException {
+				when(clock.millis()).thenReturn(200L);
+				return super.getConnection();
+			}
+		};
+		new ResourceDatabasePopulator(new DefaultResourceLoader().getResource(JdbcToolResultStore.SCHEMA))
+			.execute(source);
+		var store = new JdbcToolResultStore(new JdbcTemplate(source), clock);
+		var key = ToolResultKey.of("scope", UUID.randomUUID());
+		store.save(key, "expired", Instant.ofEpochMilli(200));
+		when(clock.millis()).thenReturn(100L);
+		assertThat(store.find(key)).isEmpty();
+		when(clock.millis()).thenReturn(100L);
+		assertThat(store.read(key, 0, 10)).isEmpty();
+	}
 
 	@Test
 	void interruptionStopsCleanupBetweenCommittedBatches() {
@@ -85,9 +109,9 @@ class JdbcToolResultStoreTests {
 			int queries;
 
 			@Override
-			public <T> List<T> query(String sql, RowMapper<T> mapper, Object... args) {
+			public <T> List<T> query(String sql, PreparedStatementSetter setter, RowMapper<T> mapper) {
 				this.queries++;
-				return super.query(sql, mapper, args);
+				return super.query(sql, setter, mapper);
 			}
 
 		};

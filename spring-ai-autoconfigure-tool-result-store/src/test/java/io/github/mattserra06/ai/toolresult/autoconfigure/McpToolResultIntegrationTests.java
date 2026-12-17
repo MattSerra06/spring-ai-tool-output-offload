@@ -28,6 +28,7 @@ import org.springframework.ai.mcp.SyncMcpToolCallbackProvider;
 import org.springframework.ai.model.chat.client.autoconfigure.ChatClientAutoConfiguration;
 import org.springframework.ai.model.tool.ToolCallingChatOptions;
 import org.springframework.ai.model.tool.autoconfigure.ToolCallingAutoConfiguration;
+import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
@@ -48,26 +49,46 @@ class McpToolResultIntegrationTests {
 				.mcpClients(client)
 				.toolNamePrefixGenerator(McpToolNamePrefixGenerator.noPrefix())
 				.build();
-			new ApplicationContextRunner()
-				.withConfiguration(AutoConfigurations.of(ToolCallingAutoConfiguration.class,
-						ChatClientAutoConfiguration.class, ToolResultStoreAutoConfiguration.class))
-				.withBean(ChatModel.class, ScriptedModel::new)
-				.withPropertyValues("spring.ai.tool-result-store.directory=" + directory,
-						"spring.ai.tool-result-store.max-result-tokens=512")
-				.run(ctx -> {
-					var answer = ctx.getBean(ChatClient.Builder.class)
-						.build()
-						.prompt()
-						.user("Find the latest status of order 42")
-						.tools(tools)
-						.call()
-						.content();
-					assertThat(answer).isEqualTo("delivered");
-				});
+			assertLookup(directory, tools);
 		}
 		finally {
 			client.closeGracefully();
 		}
+	}
+
+	@Test
+	void searchesAndReadsTheSecondMatchFromAJavaTool(@TempDir Path directory) {
+		assertLookup(directory, new Orders());
+	}
+
+	private void assertLookup(Path directory, Object tools) {
+		new ApplicationContextRunner()
+			.withConfiguration(AutoConfigurations.of(ToolCallingAutoConfiguration.class,
+					ChatClientAutoConfiguration.class, ToolResultStoreAutoConfiguration.class))
+			.withBean(ChatModel.class, ScriptedModel::new)
+			.withPropertyValues("spring.ai.tool-result-store.directory=" + directory,
+					"spring.ai.tool-result-store.max-result-tokens=512")
+			.run(ctx -> {
+				var answer = ctx.getBean(ChatClient.Builder.class)
+					.build()
+					.prompt()
+					.user("Find the latest status of order 42")
+					.tools(tools)
+					.call()
+					.content();
+				assertThat(answer).isEqualTo("delivered");
+			});
+	}
+
+	public static class Orders {
+
+		@Tool(description = "List order events")
+		public String orders() {
+			var padding = " déjà livré 📦 ".repeat(500);
+			return padding + "order 42 pending" + padding + "\nparcel A\norder 42 dispatched\ntrace 27\n"
+					+ "in transit ".repeat(20) + "status=delivered" + padding;
+		}
+
 	}
 
 	// Runs in the child JVM. Reserve stdout exclusively for MCP JSON-RPC messages.
@@ -76,9 +97,7 @@ class McpToolResultIntegrationTests {
 		System.setOut(System.err);
 		var transport = new StdioServerTransportProvider(McpJsonDefaults.getMapper(), System.in, stdout);
 		var tool = McpSchema.Tool.builder("orders", Map.of("type", "object")).description("List order events").build();
-		var padding = " déjà livré 📦 ".repeat(500);
-		String history = padding + "order 42 pending" + padding + "order 42 " + "in transit ".repeat(20)
-				+ "status=delivered" + padding;
+		String history = new Orders().orders();
 		McpServer.sync(transport)
 			.toolCall(tool, (exchange, request) -> McpSchema.CallToolResult.builder().addTextContent(history).build())
 			.build();
@@ -90,7 +109,7 @@ class McpToolResultIntegrationTests {
 
 		private String ref;
 
-		private int offset;
+		private int offset = -1;
 
 		@Override
 		public ChatOptions getOptions() {
@@ -115,10 +134,21 @@ class McpToolResultIntegrationTests {
 				}
 				case "grep_tool_result" -> {
 					var matches = result.get("matches");
-					assertThat(matches.size()).isEqualTo(2);
-					assertThat(matches.get(1).get("content").asString()).startsWith("order 42")
-						.doesNotContain("delivered");
-					this.offset = matches.get(1).get("offset").asInt();
+					if (this.offset < 0) {
+						assertThat(matches.size()).isEqualTo(2);
+						assertThat(matches.get(1).get("content").asString()).startsWith("order 42")
+							.doesNotContain("delivered");
+						this.offset = matches.get(1).get("offset").asInt();
+						yield invoke("grep_tool_result", Map.of("ref", this.ref, "query", "order 42", "offset",
+								this.offset, "before", 1, "after", 1));
+					}
+					assertThat(matches.size()).isOne();
+					var hit = matches.get(0);
+					String content = hit.get("content").asString();
+					assertThat(content).isIn("parcel A\norder 42 dispatched\ntrace 27",
+							"parcel A\\norder 42 dispatched\\ntrace 27");
+					assertThat(hit.get("offset").asInt()).isEqualTo(this.offset);
+					assertThat(hit.get("contentOffset").asInt()).isEqualTo(this.offset - content.indexOf("order 42"));
 					yield invoke("read_tool_result", Map.of("ref", this.ref, "offset", this.offset));
 				}
 				case "read_tool_result" -> {
@@ -133,7 +163,7 @@ class McpToolResultIntegrationTests {
 		}
 
 		private ChatResponse invoke(String name, Map<String, Object> arguments) {
-			var call = new AssistantMessage.ToolCall("id-" + name, "function", name,
+			var call = new AssistantMessage.ToolCall("id-" + name + "-" + this.offset, "function", name,
 					this.json.writeValueAsString(arguments));
 			return new ChatResponse(
 					List.of(new Generation(AssistantMessage.builder().toolCalls(List.of(call)).build())));

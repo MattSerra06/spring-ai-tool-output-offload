@@ -33,6 +33,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
@@ -71,7 +72,7 @@ class PostgreSqlRetrievalTests {
 			else {
 				verify(store).search(any(), any());
 			}
-			verify(store).read(any(), anyLong(), anyInt());
+			verify(store).read(any(), anyLong(), eq(8194));
 			verify(store, never()).openStream(any(), anyLong());
 		});
 	}
@@ -123,11 +124,13 @@ class PostgreSqlRetrievalTests {
 					if (this.includeContext) {
 						assertThat(data.at("/matches/0/content").asString()).startsWith("paid\\nfailed order 42");
 						assertThat(data.at("/matches/0/contentOffset").asInt()).isEqualTo(offset - 6);
+						offset = data.at("/matches/0/contentOffset").asInt();
 					}
 					yield invoke("read_tool_result", Map.of("ref", this.reference, "offset", offset));
 				}
 				case "read_tool_result" -> {
-					assertThat(data.get("content").asString()).startsWith("failed order 42");
+					assertThat(data.get("content").asString())
+						.startsWith(this.includeContext ? "paid\\nfailed order 42" : "failed order 42");
 					yield new ChatResponse(
 							List.of(new Generation(AssistantMessage.builder().content("failed order 42").build())));
 				}

@@ -147,17 +147,22 @@ final class ToolResultScanner {
 	}
 
 	private void consume(int count) {
+		this.byteOffset += utf8Length(this.window, this.start, count);
+		this.offset += count;
+		this.start += count;
+	}
+
+	// Both ends of the span must be code point boundaries.
+	static long utf8Length(CharSequence text, int start, int count) {
 		long bytes = count;
-		for (int i = this.start; i < this.start + count; i++) {
-			char ch = this.window.charAt(i);
+		for (int i = start; i < start + count; i++) {
+			char ch = text.charAt(i);
 			if (ch >= 0x80) {
 				// Each half of a supplementary code point contributes two bytes.
 				bytes += ch < 0x800 || Character.isSurrogate(ch) ? 1 : 2;
 			}
 		}
-		this.byteOffset += bytes;
-		this.offset += count;
-		this.start += count;
+		return bytes;
 	}
 
 	private int available() {

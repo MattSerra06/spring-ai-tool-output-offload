@@ -5,6 +5,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 import org.springframework.util.Assert;
 
@@ -17,6 +18,8 @@ import org.springframework.util.Assert;
  */
 public record ToolResultKey(String value) {
 
+	private static final Pattern KEY_PATTERN = Pattern.compile("[0-9a-f]{64}");
+
 	/**
 	 * Reconstitute a key from its encoded value.
 	 * @param value the lowercase hexadecimal digest
@@ -24,7 +27,7 @@ public record ToolResultKey(String value) {
 	 * hexadecimal string
 	 */
 	public ToolResultKey {
-		Assert.isTrue(value != null && value.matches("[0-9a-f]{64}"), "Invalid tool result key");
+		Assert.isTrue(value != null && KEY_PATTERN.matcher(value).matches(), "Invalid tool result key");
 	}
 
 	static void checkScope(String scope) {

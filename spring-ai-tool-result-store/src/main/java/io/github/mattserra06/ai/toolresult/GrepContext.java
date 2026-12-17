@@ -9,20 +9,20 @@ import tools.jackson.databind.JsonNode;
  * around the literal. Only this class interprets line breaks, so the two paths produce
  * identical offsets and excerpts.
  */
-record GrepContext(int before, int after) {
+record GrepContext(int before, int after, boolean allowEscapedLines) {
 
-	static final GrepContext NONE = new GrepContext(0, 0);
+	static final GrepContext NONE = new GrepContext(0, 0, false);
 
 	private static final int MAX_LINES = 5;
 
-	private static final int MAX_SIDE = 512;
+	private static final int MAX_CONTEXT_CHARS_PER_SIDE = 512;
 
 	private static final int SNIPPET_LENGTH = 96;
 
 	static GrepContext from(JsonNode args) {
 		int before = lines(args.path("before"));
 		int after = lines(args.path("after"));
-		return before == 0 && after == 0 ? NONE : new GrepContext(before, after);
+		return before == 0 && after == 0 ? NONE : new GrepContext(before, after, true);
 	}
 
 	private static int lines(JsonNode value) {
@@ -36,21 +36,29 @@ record GrepContext(int before, int after) {
 		return value.intValue();
 	}
 
+	GrepContext decoded() {
+		return hasContext() ? new GrepContext(this.before, this.after, false) : NONE;
+	}
+
+	private boolean hasContext() {
+		return this.before > 0 || this.after > 0;
+	}
+
 	int prefixLength() {
-		return (this.before == 0 && this.after == 0) ? 0 : MAX_SIDE;
+		return hasContext() ? MAX_CONTEXT_CHARS_PER_SIDE : 0;
 	}
 
 	int excerptLength(int queryLength) {
-		return (this.before == 0 && this.after == 0) ? SNIPPET_LENGTH : queryLength + MAX_SIDE;
+		return hasContext() ? queryLength + MAX_CONTEXT_CHARS_PER_SIDE : SNIPPET_LENGTH;
 	}
 
 	Excerpt excerpt(int offset, String window, int hit, int queryLength) {
-		if (this.before == 0 && this.after == 0) {
+		if (!hasContext()) {
 			return new Excerpt(offset, window, null);
 		}
 		// Spring AI can serialize a multiline tool string as one JSON string.
 		// Preserve the original characters and offsets, including JSON escapes.
-		boolean escaped = window.indexOf('\n') < 0;
+		boolean escaped = this.allowEscapedLines && window.indexOf('\n') < 0;
 		int start = hit;
 		int end = hit + queryLength;
 		for (int lines = this.before; start > 0;) {
@@ -101,6 +109,11 @@ record GrepContext(int before, int after) {
 		// Drop distant context first. If even the literal cannot fit, keep its start.
 		Excerpt shorter(int queryLength) {
 			int length = this.content.length() / 2;
+			// A long literal may be cheaper than a few highly escaped characters.
+			// Measure it alone before splitting it across the excerpt boundary.
+			if (this.contentOffset != null && this.content.length() > queryLength) {
+				length = Math.max(length, queryLength);
+			}
 			int hit = this.contentOffset == null ? 0 : this.offset - this.contentOffset;
 			int start = Math.max(0, hit - Math.max(0, length - queryLength) / 2);
 			int end = Math.min(this.content.length(), start + length);

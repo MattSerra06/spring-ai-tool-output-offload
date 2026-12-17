@@ -63,17 +63,12 @@ final class ToolResultSearch {
 			if (!grep) {
 				return readFirst(matches, next);
 			}
-			var positions = new LinkedHashMap<Integer, Long>();
 			var excerpts = new ArrayList<Excerpt>(matches.size());
 			for (Match match : matches) {
 				excerpts.add(context.excerpt(match.offset(), match.content(), Math.min(prefix, match.offset()),
 						query.length()));
-				positions.put(match.offset(), (long) match.offset());
 			}
-			if (next != null) {
-				positions.put(next, next.longValue());
-			}
-			return fit(excerpts, next, positions, query.length());
+			return fit(excerpts, next, Map.of(), query.length());
 		});
 	}
 
@@ -96,12 +91,11 @@ final class ToolResultSearch {
 				return new Page(ToolResultText.error("No match"), Map.of(), -1);
 			}
 			String json = ToolResultText.JSON.writeValueAsString(Map.of("nextOffset", next));
-			return new Page(json, Map.of(next, next.longValue()), -1);
+			return new Page(json, Map.of(), -1);
 		}
 		Match first = matches.getFirst();
 		var page = this.text.renderPage(first.content(), first.offset(), this.pageTokens);
-		int after = first.offset() + page.consumed();
-		return new Page(page.json(), Map.of(after, (long) after), page.tokens());
+		return new Page(page.json(), Map.of(), page.tokens());
 	}
 
 	private Page fit(List<Excerpt> matches, Integer next, Map<Integer, Long> positions, int queryLength) {
@@ -111,6 +105,15 @@ final class ToolResultSearch {
 			String json = render(matches, next);
 			int tokens = this.text.count(json);
 			if (tokens <= this.pageTokens) {
+				// Budgeting can move the excerpt start. Remember only the final
+				// position so either offset can be read directly, also after UTF-8 text.
+				for (Excerpt match : matches) {
+					Integer start = match.contentOffset();
+					if (start != null && start < match.offset() && !positions.isEmpty()) {
+						long prefixBytes = ToolResultScanner.utf8Length(match.content(), 0, match.offset() - start);
+						positions.put(start, positions.get(match.offset()) - prefixBytes);
+					}
+				}
 				return new Page(json, Map.copyOf(positions), tokens);
 			}
 			if (matches.size() > 1) {

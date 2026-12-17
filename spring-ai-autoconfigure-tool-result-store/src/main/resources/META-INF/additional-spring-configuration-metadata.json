@@ -1,0 +1,10 @@
+{
+  "properties": [
+    {
+      "name": "spring.ai.tool-result-store.cleanup-enabled",
+      "type": "java.lang.Boolean",
+      "description": "Run the startup and scheduled sweeps for expired results on this instance.",
+      "defaultValue": true
+    }
+  ]
+}
