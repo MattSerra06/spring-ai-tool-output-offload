@@ -1,6 +1,51 @@
 # Performance measurements
 
-[Grep context](#grep-with-nearby-lines) · [Offload thresholds](#when-does-retrieval-save-tokens) · [Agent cost and latency](#agent-benchmark-with-and-without-storage) · [API cost breakdown](#why-stored-lookups-cost-about-the-same) · [Tool text](#how-much-tool-text-reaches-the-model) · [Preview size](#choosing-a-retrieval-strategy) · [PostgreSQL search](#postgresql-literal-search) · [Pool and compression](#postgresql-under-load)
+[Repeated lookups and dense grep](#repeated-lookups-and-dense-grep) · [Grep context](#grep-with-nearby-lines) · [Offload thresholds](#when-does-retrieval-save-tokens) · [Agent cost and latency](#agent-benchmark-with-and-without-storage) · [API cost breakdown](#why-stored-lookups-cost-about-the-same) · [Tool text](#how-much-tool-text-reaches-the-model) · [Preview size](#choosing-a-retrieval-strategy) · [PostgreSQL search](#postgresql-literal-search) · [Pool and compression](#postgresql-under-load)
+
+## Repeated lookups and dense grep
+
+These local tests compare the same requests against `7e23607` and the optimized implementation. They measure application work. The [remote model trials](#agent-benchmark-with-and-without-storage) used an earlier release.
+
+### JSON Pointer on PostgreSQL
+
+When the same reader returns to the same JSON string, object or array, it can reuse the byte position recorded during the first parse. Every call reopens the store with the scoped key, checks expiry and parses the selected value. A different key or pointer needs a fresh lookup. The reader retains one position and no selected content.
+
+| Operation | SQL calls | Payload bytes read | Median ms |
+| --- | ---: | ---: | ---: |
+| First lookup of a late string | 12 → 12 | 2,703,396 → 2,703,396 | 13.91 → 14.05 |
+| Repeat that lookup | 12 → 1 | 2,703,396 → 149 | 12.27 → 0.56 |
+| Repeat a late object lookup | 12 → 1 | 2,703,396 → 174 | 12.83 → 0.70 |
+| Repeat a string lookup in the middle | 12 → 1 | 2,703,396 → 65,536 | 12.45 → 0.79 |
+| Repeat grep inside a long string | 12 → 2 | 2,703,396 → 327,680 | 17.18 → 3.22 |
+| Raw read near the end, fresh reader | 12 → 12 | 2,703,396 → 2,703,396 | 12.64 → 13.03 |
+
+We used 32,768 multilingual orders, a 256-token page, JTokkit and a local PostgreSQL 17 database with `EXTERNAL` storage. Four JVMs ran in baseline, candidate, candidate, baseline order. Each row covers 30 measured calls per implementation after five warm-ups per JVM and case. Response hashes matched. Byte counts sum the binary slices returned by JDBC, excluding protocol overhead. The 149-byte result reflects the short distance to the end of this fixture. A middle lookup usually fetches at least the initial 64 KiB slice.
+
+### Dense grep pages
+
+JTokkit can measure a prefix of a large match list before formatting the entire page. If that prefix fits, the renderer still tries the full list. It measures the exact serialized response, including the continuation, before returning it. Page boundaries may change. Always follow `nextOffset`.
+
+We exhausted **864 synthetic searches** with 28 ordered matches each. We varied the order of cheap and expensive excerpts, 32 seeds, zero, one or five preceding lines, and page budgets of 128, 256 and 2,048 tokens. All 24,192 hits were recovered in order per implementation.
+
+| Metric across all searches | Baseline | Prefix sizing | Change |
+| --- | ---: | ---: | ---: |
+| UTF-16 units passed to the tokenizer | 79,057,741 | 34,782,466 | −56.0% |
+| Pages needed | 13,624 | 12,288 | −9.81% |
+| Estimated tokens in returned pages | 2,550,701 | 2,538,409 | −0.48% |
+
+318 searches used fewer pages, 542 were unchanged and four needed one additional page. The savings came from the smaller budgets. All three totals stayed unchanged at 2,048 in this fixture. A separate dense log with five lines on both sides at 2,048 reduced tokenizer input from 184,317 to 139,956 units. Highly repetitive text at the same budget increased it from 47,552 to 56,757 because a fitting prefix triggered another measurement of the full list. Tokenizer work includes discarded candidates. Only the returned pages reach the model. These tests exclude history, tool definitions and model output.
+
+### Repeated action results
+
+The built-in estimator can reuse the previous action's complete count or its measured prefix within one batch. Each result still counts toward the batch budget. Saved results get separate keys and a preview when space permits. With four results of about 1,005,000 characters each per batch, we measured the processor with a counting store that discarded the writes.
+
+| Payloads | Median thread CPU per batch | Median allocated KiB |
+| --- | ---: | ---: |
+| Identical | 2.51 → 1.11 ms | 1,747 → 653 |
+| Same measured prefix, different tails | 2.45 → 1.02 ms | 1,737 → 642 |
+| Different first character | 2.42 → 2.40 ms | 1,748 → 1,749 |
+
+Each side pools 110 batches after 24 warm-up batches per JVM. Every batch made four saves. The optimization reduces local work and leaves the model's token budget unchanged. Custom estimators still see each input separately.
 
 ## Grep with nearby lines
 
@@ -425,6 +470,29 @@ Qwen3 supplied a JSON pointer for plain text in all six first searches on stored
 
 ## PostgreSQL under load
 
+### Pool size at 8 to 200 clients
+
+We replayed **24,000 calls** against local PostgreSQL 17.12. Each request used HikariCP to save a 321,150-byte BGL log, found a late timestamp using native search with `before: 1` and read from `contentOffset`. Each call returned the expected page, executed the source once and acquired a connection three times. No model inference, remote network or expiry sweeps were included.
+
+| Clients | Connections | Calls/s | Median ms | p95 ms | p99 ms | Mean pool wait ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 10 | 263.36 | 19.37 | 69.78 | 183.11 | 0.03 |
+| 8 | 4 | 256.40 | 21.58 | 79.64 | 211.52 | 11.60 |
+| 24 | 10 | 385.99 | 52.46 | 116.28 | 159.97 | 29.48 |
+| 24 | 4 | 312.86 | 58.74 | 163.64 | 370.11 | 56.33 |
+| 50 | 10 | 302.38 | 104.29 | 341.89 | 1527.58 | 116.18 |
+| 50 | 4 | 271.81 | 140.51 | 385.12 | 553.13 | 145.56 |
+| 100 | 10 | 344.35 | 189.26 | 650.00 | 936.40 | 202.94 |
+| 100 | 4 | 276.72 | 243.92 | 847.32 | 1058.28 | 290.60 |
+| 200 | 10 | 322.77 | 388.27 | 1154.79 | 1349.88 | 422.74 |
+| 200 | 4 | 276.37 | 488.34 | 1105.94 | 1363.56 | 524.52 |
+
+Both processes ran the same code. Each used four active processors, a 512 MiB initial heap and a 1.5 GiB maximum. After 400 warm-up calls per configuration, six rounds of 400 calls per configuration alternated pool order and client order. Throughput divides 2,400 calls by total batch time. Percentiles use nearest ranks. Pool wait sums connection acquisition time per call and is already included in the latency. The database used `EXTERNAL` storage and `max_wal_size=4GB` with durability enabled.
+
+Ten connections had higher aggregate throughput at every client count, with substantial variation between rounds. At 50 clients the ten-connection pool had a worse p99. At 200 clients, it spent 422.74 ms of the average 458.59 ms acquiring connections. PostgreSQL reported zero deadlocks. The most frequent sampled waits were relation extension and WAL writes. JDK Flight Recorder reported maximum GC pauses of 57.83 ms with ten connections and 65.24 ms with four, including warm-up. These samples do not establish an optimal pool size. Load-test with the actual disk and network before sizing a deployment.
+
+### Streaming and storage controls
+
 Slow writes can occupy the whole pool and delay reads. In a separate streaming test, one batch fell to 31.0 calls/s during a checkpoint whose slowest file sync took 5.04 s. One sample showed the checkpointer in `DataFileSync`, nine connections waiting on `WALWrite` and one on `WalInitSync`. Write-ahead log waits also occurred outside checkpoints. A short benchmark can miss these stalls.
 
 **JDBC control.** A separate JDBC client ran four transactions per request (insert, two slices and a page read) with precomputed payload and offset, skipping tokenization, scanning and Spring AI. With 4,320 measured calls per case it reached 264.0 calls/s at 8 clients and 357.6 at 24. Raising `max_wal_size` to 4 GB gave 333.9 at 24. These separate runs show that PostgreSQL can serve 24 clients here. They cannot isolate framework overhead or establish an optimal WAL size.
@@ -445,7 +513,7 @@ The starter leaves pool sizing and PostgreSQL settings to the deployment. Measur
 
 ## Local reads
 
-For a 2,490,397-byte multilingual JSON file with 32,768 orders, a late scalar JSON Pointer took **7.76 → 3.51 ms**. A distant raw read took **7.07 → 5.93 ms** on a fresh reader. After a previous seek to the last order, jumps within the last quarter took **5.94 → 0.54 ms**, fetching a median of **2,269,106 → 24,576 bytes**. These are medians of 21 reads after 10 warm-ups, with 256-token pages. Response hashes matched across versions. JSON selection still processes the full document.
+For a 2,490,397-byte multilingual JSON file with 32,768 orders, a late scalar JSON Pointer took **7.76 → 3.51 ms**. A distant raw read took **7.07 → 5.93 ms** on a fresh reader. After a previous seek to the last order, jumps within the last quarter took **5.94 → 0.54 ms**, fetching a median of **2,269,106 → 24,576 bytes**. These are medians of 21 reads after 10 warm-ups, with 256-token pages. Response hashes matched across versions. These measurements predate the reuse of JSON Pointer positions for repeated lookups.
 
 ## Remote model and MCP
 

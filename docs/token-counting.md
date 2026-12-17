@@ -31,6 +31,13 @@ The processor replaces every result with a partial count before allocating the
 remaining batch budget. It measures the complete JSON for previews, references,
 read pages and grep responses. Custom estimators still receive the full input.
 
+Within a batch, the built-in estimator can reuse the previous action’s count
+for identical text. A partial count can also apply to a different result with
+the same counted prefix and matching Unicode boundary. The processor compares
+at most two more UTF-16 units beyond that prefix. Each result still counts
+toward the batch budget. Saved results get separate keys and a preview when
+space permits. Reuse saves tokenizer work without reducing the model’s input.
+
 ## Measurements for complete counts
 
 One fresh Linux JVM per case, Amazon Corretto 21.0.13.1, Serial GC, 64 MiB initial heap,

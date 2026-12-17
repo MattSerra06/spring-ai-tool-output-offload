@@ -351,7 +351,7 @@ File storage writes the expiry header and encodes the text incrementally in UTF-
 | First raw page, next page or match on the last raw grep page | One bounded file read or SQL `SUBSTRING` on a cursor hit. The store checks expiry on every request. |
 | Literal search | Eligible raw searches use one bounded PostgreSQL query. Otherwise the scanner reads forward with bounded memory. JDBC fetches 64 KiB first and up to 256 KiB per subsequent query, checking the key and expiry on each fetch. Later slices can read ahead of a match. A missing literal may require scanning the entire result over several calls. |
 | Arbitrary offset or lost cursor | After native search verifies ASCII, raw reads can seek directly to any valid offset. Otherwise the reader resumes at the nearest earlier byte position or scans from the start. Each request retains at most 256 positions across all results, including raw hits, page boundaries and checkpoints every 65,536 UTF-16 units. |
-| JSON Pointer | Parses the UTF-8 stream directly, validates the suffix and materializes the selected value on each call. Prefer a narrow pointer or raw search for very large documents. |
+| JSON Pointer | The first lookup parses the UTF-8 document through the suffix. Repeated lookups of the same string, array or object can seek directly to it. Every call checks expiry and materializes the selected value. Prefer a narrow pointer for large documents. |
 
 Custom `ToolResultStore` implementations should override both `read` and `openStream` for efficient retrieval. The defaults load the entire value using `find`. Store immutable UTF-8 values and return an empty optional for missing or expired keys. Configure tool-call limits, connection timeouts and storage quotas at the application level. Treat retrieved content as untrusted input.
 
@@ -456,6 +456,12 @@ In a [scripted comparison](docs/benchmarks.md#choosing-a-retrieval-strategy) on 
 
 Results depend on reliable tool calling. In [separate tests with smaller models](docs/benchmarks.md#choosing-a-retrieval-strategy), Gemma returned the exact answer in 4 of 18 attempts, with 10 provider errors. A local Qwen3 model completed all 18 attempts and met the exact output requirement in none. The [MCP checks](docs/benchmarks.md#remote-model-and-mcp) used a prescribed tool sequence and included public queue time.
 
+### Repeated lookups
+
+A [repeated JSON Pointer lookup](docs/benchmarks.md#json-pointer-on-postgresql) near the end of a 2.7 MB multilingual document took one SQL query and 0.56 ms at the median. The first lookup took 12 queries and 14.05 ms. The result remains scoped and expires normally. A repeat lookup near the middle fetched a 64 KiB slice.
+
+In [864 scripted searches](docs/benchmarks.md#dense-grep-pages), sizing dense grep pages reduced local tokenizer input by 56%. The returned pages used 0.48% fewer estimated tokens. Most of the gain came from avoiding work inside the application.
+
 ### PostgreSQL under load
 
 Each call saved a 321,150-byte log, searched for a timestamp near the end and read the matching page. We used the default native search setting, PostgreSQL 17.12 on the same host and a pool of ten connections. Each column covers 2,880 successful calls with a scripted model. Timings exclude remote inference.
@@ -469,7 +475,7 @@ Each call saved a 321,150-byte log, searched for a timestamp near the end and re
 
 Throughput stayed close to 320 calls/s as concurrency tripled, while median latency nearly tripled. At 24 clients, calls spent an average of 35.98 ms acquiring connections. Measure pool wait and write latency on your deployment, especially with a remote database.
 
-[Workload and search settings](docs/benchmarks.md#postgresql-literal-search) · [PostgreSQL operations](docs/postgresql.md)
+[Pool size at 8 to 200 clients](docs/benchmarks.md#pool-size-at-8-to-200-clients) · [Workload and search settings](docs/benchmarks.md#postgresql-literal-search) · [PostgreSQL operations](docs/postgresql.md)
 
 ## Build and test
 

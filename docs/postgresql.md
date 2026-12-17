@@ -87,6 +87,20 @@ We serialized the [Loghub BGL sample](https://github.com/logpai/loghub/blob/mast
 
 One PL/pgSQL session read warm data in 24,580-byte pages at byte offsets 228,286 and 2,476,336. Full scans fetched 64 KiB then 256 KiB per slice. Values are medians of six batch averages after warm-up, rotating EXTERNAL, LZ4 and PGLZ through all six orders. These server timings on a shared host exclude commits, network and JVM work.
 
+### Large values and compression
+
+We also tested 1, 5, 10 and 50 MiB payloads on PostgreSQL 17.12. For a 50 MiB synthetic JSON Lines payload with changing IDs, the table below shows medians across three fresh single-result schemas per policy. The 24,580-byte range started 92,864 bytes before the end. Seven warm range reads per schema used `EXPLAIN (ANALYZE, BUFFERS)`. Relation size includes indexes and TOAST. WAL measures the insert transaction using the cluster-wide insertion position.
+
+| Storage | Relation bytes | Insert WAL bytes | Shared buffer hits per late read |
+| --- | ---: | ---: | ---: |
+| `EXTERNAL` | 54,476,800 | 56,115,208 | 8 |
+| Whole-value LZ4 | 7,110,656 | 7,246,336 | 861 |
+| Experimental 256 KiB LZ4 fragments | 7,225,344 | 7,315,552 | 12 |
+
+On 50 MiB of base64 from seeded random bytes, both whole-value policies used 54,476,800 relation bytes and eight buffer hits. The fragmented prototype used 54,853,632 bytes and eleven hits. Buffer hits count accesses, including repeat visits. These isolated tests disabled autovacuum and kept durability enabled. They do not predict steady-state storage under concurrent expiry.
+
+The prototype used a separate table and a join. Native search would also need to handle literals that span fragments. The starter retains its single-row schema. Prefer `EXTERNAL` for frequent late reads. Measure both payload compressibility and lookup frequency before choosing LZ4.
+
 ## Manage expiry and cleanup
 
 The settings above show the default retention and cleanup limits. Each read binds the application clock after acquiring its connection. A result that expires in the pool queue is already inaccessible, even before cleanup deletes the row. Keep application clocks synchronized. Rolling back a Spring transaction also discards results saved within it.
@@ -97,9 +111,11 @@ For a shared store, run one sweeper and set `spring.ai.tool-result-store.cleanup
 
 Each batch commits separately unless the caller already has a transaction on the same data source. Concurrent sweeps can wait on row locks. Reduce the batch size to shorten transactions and monitor dead tuples and autovacuum as expired rows accumulate.
 
+If a JDBC stream reader is interrupted, it throws `InterruptedIOException` before fetching its next slice. File cleanup checks interruption between entries. An interrupt does not cancel a SQL statement already in progress. Configure JDBC and pool timeouts in the application.
+
 ## Validate capacity before deployment
 
-Run the [storage workload](benchmarks.md#postgresql-literal-search) with your expected result sizes, request rate and retention period. Include the network hop between the application and PostgreSQL. Test early, late and missing matches on representative text.
+Compare [pool sizes under load](benchmarks.md#pool-size-at-8-to-200-clients). Run the [storage workload](benchmarks.md#postgresql-literal-search) with your expected result sizes, request rate and retention period. Include the network hop between the application and PostgreSQL. Test early, late and missing matches on representative text.
 
 Estimate live rows by multiplying saved results per second by retention in seconds. Measure disk use per row with indexes and TOAST included. Allow extra space for delayed cleanup, dead tuples and WAL. Check pool wait, p95 and p99 latency across several checkpoints and cleanup cycles before choosing a storage policy.
 
