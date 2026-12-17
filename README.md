@@ -212,6 +212,8 @@ To inspect the second match, call `read_tool_result` with its `offset` and the s
 | `pointer` | Optional JSON Pointer up to 4,096 UTF-16 units. For example, `/0/text` selects the first classic MCP text block. Strings are unescaped. Objects and arrays are serialized as compact JSON. Omit for raw text. |
 | `query` | Case-sensitive literal of 1–1,024 UTF-16 units. Required for grep. On read it locates the first match. An empty read query disables search. No regular expressions or shell expansion. |
 | `offset` | Zero-based UTF-16 position in the selected text. Defaults to zero. Use offsets returned by the tools to avoid splitting a Unicode character. |
+| `before`, `after` | Optional line counts for grep, each from 0 to 5. |
+| `group` | Optional boolean for grep. Set to `true` to combine overlapping line excerpts. Defaults to `false`. |
 
 ### Include nearby lines
 
@@ -234,14 +236,32 @@ When the answer is on the line before or after a match, `grep_tool_result` can r
 ```
 
 - `before` and `after` are optional integers from 0 to 5. Set both to the same number for symmetric context, like [ripgrep](https://github.com/BurntSushi/ripgrep)'s `-C`. The search remains literal and runs inside the application or database.
-- A positive count includes the matching line and up to the requested adjacent lines. `offset` always points to the match. `contentOffset` points to the beginning of the returned text in the same selection. Use either with `read_tool_result` for a longer passage.
+- A positive count includes the matching line and up to the requested adjacent lines. For a single hit, `offset` points to the match. `contentOffset` points to the beginning of the returned text in the same selection. Use either with `read_tool_result` for a longer passage.
 - The window extends at most 512 UTF-16 units on either side of the literal. Long lines and tight token budgets can shorten excerpts. Nearby matches may repeat text. Omit context when the default excerpt already contains the answer.
 
 In [scripted tests](docs/benchmarks.md#grep-with-nearby-lines) with identical tool descriptions and short prompts, fetching one preceding line saved 60.1% of estimated task tokens compared with grep followed by a read. Adding an unnecessary line for eight matches increased usage by 11.4%.
 
 For raw text without a line feed in the search window, grep treats an unescaped `\n` sequence as a line break to support JSON-encoded logs. This can split plain text containing a literal backslash and `n`. A string selected by JSON Pointer has already been decoded and uses actual line feeds only.
 
-**Continue a search.** Grep returns up to 20 non-overlapping matches per page. With zero or omitted line counts, excerpts start at each match and span up to 96 UTF-16 units. The token budget can reduce either limit. Repeat with the same `query`, `pointer` and line counts, using the search response’s `nextOffset`, even when `matches` is empty. Stop when `nextOffset` is absent.
+### Group nearby matches
+
+If failures tend to occur together, add `"group": true` to a grep with `before` or `after`. For example, searching for `FAILED` with one line on each side returns both hits in one excerpt.
+
+```json
+{
+  "matches": [
+    {"offsets": [7, 16], "contentOffset": 0, "content": "job=42\nFAILED A\nFAILED B\nend"}
+  ]
+}
+```
+
+Use any entry in `offsets` to read from that match. A single hit still has `offset`. Grouping applies only to overlapping excerpts on the same page and has no effect without line context. The 512-unit limit applies to each side of each hit, so a group can be longer.
+
+In [scripted tasks](docs/benchmarks.md#grouping-overlapping-excerpts) with short prompts, grouping saved 19.7% of estimated tokens for 20 neighboring hits with one line on either side. Five scattered hits cost 0.4% more. Leave grouping off for sparse matches.
+
+### Pagination
+
+**Continue a search.** Grep returns up to 20 non-overlapping matches per page, counted before grouping. With zero or omitted line counts, excerpts start at each match and span up to 96 UTF-16 units. The token budget can reduce either limit. Repeat with the same `query`, `pointer`, `group` and line counts, using the search response’s `nextOffset`, even when `matches` is empty or the next match is already visible in the context. Stop when `nextOffset` is absent.
 
 **Continue reading.** A read page contains `offset`, `content` and an optional `nextOffset`. Keep the same pointer and omit the query once you have content. A read with a query may return only `nextOffset` if it reaches the scan limit before finding a match. Repeat the query at that offset. A final miss returns `{"error":"No match"}`. Pages can split JSON syntax.
 
@@ -351,7 +371,7 @@ File storage writes the expiry header and encodes the text incrementally in UTF-
 | First raw page, next page or match on the last raw grep page | One bounded file read or SQL `SUBSTRING` on a cursor hit. The store checks expiry on every request. |
 | Literal search | Eligible raw searches use one bounded PostgreSQL query. Otherwise the scanner reads forward with bounded memory. JDBC fetches 64 KiB first and up to 256 KiB per subsequent query, checking the key and expiry on each fetch. Later slices can read ahead of a match. A missing literal may require scanning the entire result over several calls. |
 | Arbitrary offset or lost cursor | After native search verifies ASCII, raw reads can seek directly to any valid offset. Otherwise the reader resumes at the nearest earlier byte position or scans from the start. Each request retains at most 256 positions across all results, including raw hits, page boundaries and checkpoints every 65,536 UTF-16 units. |
-| JSON Pointer | The first lookup parses the UTF-8 document through the suffix. Repeated lookups of the same string, array or object can seek directly to it. Every call checks expiry and materializes the selected value. Prefer a narrow pointer for large documents. |
+| JSON Pointer | The first lookup parses the UTF-8 document through the suffix. The reader remembers up to eight positions for strings, arrays and objects so it can seek back to a recent selection. Every call checks expiry and materializes the selected value. Prefer a narrow pointer for large documents. |
 
 Custom `ToolResultStore` implementations should override both `read` and `openStream` for efficient retrieval. The defaults load the entire value using `find`. Store immutable UTF-8 values and return an empty optional for missing or expired keys. Configure tool-call limits, connection timeouts and storage quotas at the application level. Treat retrieved content as untrusted input.
 
@@ -458,7 +478,7 @@ Results depend on reliable tool calling. In [separate tests with smaller models]
 
 ### Repeated lookups
 
-A [repeated JSON Pointer lookup](docs/benchmarks.md#json-pointer-on-postgresql) near the end of a 2.7 MB multilingual document took one SQL query and 0.56 ms at the median. The first lookup took 12 queries and 14.05 ms. The result remains scoped and expires normally. A repeat lookup near the middle fetched a 64 KiB slice.
+When alternating between [two JSON Pointers](docs/benchmarks.md#alternating-json-pointers) in a 2.7 MB multilingual document on PostgreSQL, revisiting a field took one query instead of 12. Median latency fell from 28.35 to 0.99 ms. First visits still scanned the document. The reader retains positions and paths, checks expiry and reads the selected value again.
 
 In [864 scripted searches](docs/benchmarks.md#dense-grep-pages), sizing dense grep pages reduced local tokenizer input by 56%. The returned pages used 0.48% fewer estimated tokens. Most of the gain came from avoiding work inside the application.
 

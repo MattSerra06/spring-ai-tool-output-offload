@@ -4,11 +4,54 @@
 
 ## Repeated lookups and dense grep
 
-These local tests compare the same requests against `7e23607` and the optimized implementation. They measure application work. The [remote model trials](#agent-benchmark-with-and-without-storage) used an earlier release.
+These tests run locally. The first three experiments use `b2acc59` as the baseline. The [remote model trials](#agent-benchmark-with-and-without-storage) used an earlier release.
+
+### Grouping overlapping excerpts
+
+Use [`group`](../README.md#group-nearby-matches) when the same lines appear in several grep excerpts. It defaults to `false`. The table shows mean estimated input plus output tokens across all turns with a short prompt. The control uses the updated tool definitions with grouping off. Percentages compare grouping with the original, using unrounded means.
+
+| Log and lines requested on each side | Original | Control | Grouped¹ | Change | Change with longer prompt |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Small inline result | 1,100 | 1,100 | 1,100 | 0% | 0% |
+| Two neighboring hits, one line | 1,952 | 1,951 | 1,936 | −0.8% | −0.1% |
+| Five scattered hits, one line | 2,188 | 2,190 | 2,197 | +0.4% | +0.1% |
+| Twenty neighboring hits, one line | 5,370 | 5,368 | 4,312 | −19.7% | −4.9% |
+| Twenty neighboring hits, five lines | 8,725 | 8,729 | 4,649 | −46.7% | −16.2% |
+
+¹ The script set `group=true` only when asking for context. For scattered hits the argument adds tokens without removing duplicate text. The inline task needed no grep. Both twenty-hit cases still took four model calls, including a follow-up search. A small page budget can split overlapping groups and reduce the benefit.
+
+We ran 1,080 scripted Spring AI tasks across nine scenarios, ten seeds, two prompt lengths, two stores (files and PostgreSQL 17) and three variants. Each mean covers 20 tasks. The other four scenarios searched for one, two, four or eight literals without line context. The longer prompt appended 4,096 copies of ` context`. All scripts fetched the log once, returned the expected ordered job codes and preserved the hit count and number of model calls.
+
+A loopback HTTP endpoint supplied scripted replies. JTokkit counted the serialized messages and tool definitions on every request and each assistant reply, including tool arguments. The tool definitions cost 375 tokens per request in all three variants. Generated references can vary slightly in token count. We used the default 8,192-token threshold, 128-token preview and 2,048-token page. This experiment measures token estimates only. It cannot predict how often a model would choose grouping, provider charges or task latency.
+
+### Alternating JSON Pointers
+
+The reader now remembers up to eight scoped positions per request. With one position, each new pointer displaced the previous one. The table compares median read latency and SQL statements per read on local PostgreSQL 17.
+
+| Access pattern | SQL statements | Median ms |
+| --- | ---: | ---: |
+| Repeat one string | 1 → 1 | 0.91 → 0.89 |
+| Alternate two strings | 12 → 1 | 28.35 → 0.99 |
+| Rotate through eight strings | 12 → 1 | 43.22 → 0.85 |
+| Visit a different string each time | 12 → 12 | 20.70 → 21.18 |
+
+The 2,736,164-byte document held 32,768 multilingual orders. Alternating between `/orders/16000/status` and `/orders/32766/status` reduced JDBC payload per repeat read from the entire document to 65,536 or 151 bytes, depending on the remaining suffix. New or evicted paths still require a full parse. The selected value is materialized on each call.
+
+We used 256-token pages and four JVMs in baseline, candidate, candidate, baseline order. Each pattern had 16 warm-ups and 24 timed reads per JVM, giving 48 observations per variant. Shared host load affects latency. Query counts and transferred bytes provide a more stable comparison.
+
+### Multilingual results
+
+When a non-ASCII character occurs in the first 1,024 UTF-16 units, the reader avoids an unsuccessful [native search attempt](postgresql.md#search-a-stored-result). On a 425,995-byte multilingual result, an early match took **one pool checkout instead of two**. A miss took three instead of four. Checkout counts stayed the same for ASCII text and for text with its first non-ASCII character beyond the prefix.
+
+We counted HikariCP checkouts on PostgreSQL 17 over 12 paired rounds of 20 searches per case and variant after three warm-ups. We measured connection acquisitions. Pool wait time was outside the scope of this test. In a separate microbenchmark, recording the length hint for a large ASCII string took 247 ns at the median, up from 17 ns. The prefix check runs once per save to a searchable store.
+
+### Earlier experiments
+
+The following measurements compare `7e23607` with `b2acc59`.
 
 ### JSON Pointer on PostgreSQL
 
-When the same reader returns to the same JSON string, object or array, it can reuse the byte position recorded during the first parse. Every call reopens the store with the scoped key, checks expiry and parses the selected value. A different key or pointer needs a fresh lookup. The reader retains one position and no selected content.
+When the same reader returns to the same JSON string, object or array, it can reuse the byte position recorded during the first parse. Every call reopens the store with the scoped key, checks expiry and parses the selected value. At the time of this experiment, the reader retained one position and no selected content. The [alternating lookup test](#alternating-json-pointers) covers the current eight-entry history.
 
 | Operation | SQL calls | Payload bytes read | Median ms |
 | --- | ---: | ---: | ---: |
@@ -53,7 +96,7 @@ Use `before` or `after` when the answer lies close to a known literal. A single 
 
 ### Estimated tokens per task
 
-We ran **720 local scripted tasks** with Spring AI, ten synthetic logs per case, two prompt lengths and both file storage and PostgreSQL 17. Each cell averages 20 runs with a short prompt. All runs returned the expected codes and called the source tool once.
+Before adding grouping, we ran **720 local scripted tasks** with Spring AI, ten synthetic logs per case, two prompt lengths and both file storage and PostgreSQL 17. Each cell averages 20 runs with a short prompt. All runs returned the expected codes and called the source tool once.
 
 | Evidence needed | Original | Same strategy¹ | With context² |
 | --- | ---: | ---: | ---: |

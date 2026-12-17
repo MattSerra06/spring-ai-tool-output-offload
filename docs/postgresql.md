@@ -44,6 +44,8 @@ The optimization requires all of the following.
 - The full result exceeds 65,536 UTF-16 units. Even a short suffix qualifies because locating it in a stream can require scanning the entire prefix. The query contains at most 32 UTF-16 units. The scan budget is at most 4,194,304 candidate starts, with at most 20 hits and 65,536 units per excerpt.
 - The lookup addresses raw text. JSON Pointer selections have independent offsets.
 
+On save, the reader checks the first 1,024 UTF-16 units for non-ASCII characters. If it finds one, it skips the length hint and goes straight to streaming on subsequent searches. An ASCII prefix alone cannot establish that the whole value is ASCII. PostgreSQL still verifies the byte length before using byte offsets. See [pool checkouts for multilingual results](benchmarks.md#multilingual-results).
+
 For other cases the reader scans a stream and checks expiry when it fetches each slice. When a database check rules out a result, the fallback can cost an extra round trip. A failed SQL operation produces a storage error. Set `spring.ai.tool-result-store.jdbc.native-search=false` to use streaming consistently, for example when most data is compressed or multilingual. Compare [the same workload with each setting](benchmarks.md#isolating-the-native-search-setting).
 
 ### Follow-up reads and concurrency
