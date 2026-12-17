@@ -4,6 +4,12 @@
 
 Start with [ManualWiringTests](../spring-ai-tool-result-store/src/test/java/example/ManualWiringTests.java) to see the smallest working client. For a full application, follow [ChatClientIntegrationTests](../spring-ai-autoconfigure-tool-result-store/src/test/java/io/github/mattserra06/ai/toolresult/autoconfigure/ChatClientIntegrationTests.java) from the initial prompt to a second tool call that retrieves stored text. The same integration handles ordinary calls and streaming.
 
+## Architecture
+
+![Spring AI tool calling, token budgets and scoped access to local files or PostgreSQL](images/tool-result-architecture.svg)
+
+The [before and after comparison](../README.md#what-the-model-sees) shows the messages that cross the model boundary. The [design choices](../README.md#design-choices) explain which ideas from other agents carry over to a shared Spring application.
+
 ## Follow one tool result
 
 Suppose an order tool returns a 30,000-token delivery manifest. The model needs one tracking code near the end. With the default limits, the flow looks like this.

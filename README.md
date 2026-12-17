@@ -1,16 +1,104 @@
 # Spring AI Tool Result Store
 
-Keep large tool results out of a model's context while letting it retrieve the original data. The starter works with Spring AI's standard `ChatClient` loop, including Java tools, functions and MCP callbacks. It supports both `call()` and `stream()`.
+Keep large tool results out of the model’s context. This Spring AI starter saves the original text in local files or PostgreSQL. The model gets a short preview and a reference it can search or read without repeating the action.
 
-For example, a tool returns a 30,000-token JSON document. The model receives a short preview, a reference and two retrieval tools. It can fetch the matching record without calling the original tool again. Small results pass through unchanged when the batch fits.
+[Quick start](#quick-start) · [Architecture](#architecture) · [Design choices](#design-choices) · [Configuration](#configuration) · [Benchmarks](docs/benchmarks.md) · [Code guide](docs/README.md)
 
-**Compatibility** · Java 21+ · Spring AI 2.1.0 · Spring Boot 4.2.0
+## Tokens, cost and completion time
 
-[Code guide](docs/README.md) · [PostgreSQL](docs/postgresql.md) · [Architecture en français](docs/architecture-spring-ai-2.1.md) · [Research on agent implementations](research/agent-tool-outputs.md) · [Benchmarks](docs/benchmarks.md)
+We asked Luna, Terra, Sol and Astra to find **one tracking code in a 1 MiB delivery manifest**. With compact retrieval, the agent used **99.51% fewer tokens**, cost **99.76% less** in estimated API charges and finished **0.80 s sooner** on average. Both configurations returned the exact code in all 12 trials.
+
+| Per lookup | Full result | Compact |
+| --- | ---: | ---: |
+| Total tokens | 354,085 | **1,737** |
+| API cost, USD | 2.4562 | **0.0058** |
+| Mean time | 5.03 s | **4.23 s** |
+| Model calls | 2 | 3 |
+
+At the measured rates, that saves an estimated **$2,450.40 per 1,000 lookups**. The full manifest triggered long-context pricing. Compact retrieval was faster in 8 of 12 pairs. At 300 rows it still cut cost by 79.4%, but the extra model call added 2.22 s on average.
+
+Compact used a **128-token preview and 256-token pages**. The starter defaults to 128 and 2,048. The [full benchmark](docs/benchmarks.md#agent-benchmark-with-and-without-storage) covers 168 tasks and 467 model calls on revision `b191a07`.
+
+<details>
+<summary>Compare all five tasks and see how we counted tokens</summary>
+
+Each row shows the change from sending the full manifest. The model looked up a tracking code in each task. The row marked ¹ adds a second tool call to request a signed receipt with that code. A negative time means the agent finished sooner.
+
+| Rows | Tokens | Cost | Time (s) |
+| ---: | ---: | ---: | ---: |
+| 6 | +130.6% | +107.6% | +1.29 |
+| 300 | −78.5% | −79.4% | +2.22 |
+| 300¹ | −84.4% | −72.8% | +2.37 |
+| 4,260 | −98.3% | −98.4% | +0.83 |
+| 13,650 | −99.51% | −99.76% | −0.80 |
+
+Each configuration ran three times per model with PostgreSQL 17. We averaged all attempts, including one incorrect answer with the full 4,260-row manifest. The six-row result stayed inline with the earlier 512-token preview setting. The two retrieval tool definitions still added 560 tokens. All other rows compare full results with Compact.
+
+We counted every turn, including tool definitions and repeated history. Cost uses separate rates for ordinary input, cache reads, cache writes and output, with long-context rates applied per call. Time covers the entire `ChatClient.call()`, including the network and tool execution. Changes use unrounded means.
+
+[Per-model results and pricing](docs/benchmarks.md#agent-benchmark-with-and-without-storage) · [90 local checks at current defaults](docs/benchmarks.md#deterministic-manifest-checks)
+
+</details>
+
+## What the model sees
+
+The model calls the manifest tool once. The preview shows the first and last tickets. The requested ticket, `T57983`, is in the middle, so the model searches the saved result.
+
+![Without storage the model receives 13,650 rows. With storage it receives a preview, searches for T57983 and gets tracking code AB29D575.](docs/images/model-context.svg)
+
+The matching excerpt already contains the answer. If the model needs more context, it can call `read_tool_result` at the match offset.
+
+<details>
+<summary>Inspect the preview, search request and matching excerpt</summary>
+
+This example replays a benchmark manifest locally with the current defaults. The snippets shorten the preview and excerpt. The reference changes on each save.
+
+**1. The advisor replaces the full manifest with a preview.**
+
+```json
+{
+  "truncated": true,
+  "estimatedTokensAtLeast": 11104,
+  "countedChars": 32768,
+  "ref": "a710eb8a-0d4b-4ba1-b7d3-03010f741d6b",
+  "read": "read_tool_result",
+  "grep": "grep_tool_result",
+  "preview": "… Ticket T51000 … Ticket T64649 …"
+}
+```
+
+**2. The model calls `grep_tool_result`.**
+
+```json
+{
+  "ref": "a710eb8a-0d4b-4ba1-b7d3-03010f741d6b",
+  "query": "Ticket T57983"
+}
+```
+
+**3. The application returns the match and a position to resume the search.**
+
+```json
+{
+  "matches": [
+    {
+      "offset": 541918,
+      "content": "Ticket T57983 | tracking=AB29D575 | depot=Dublin …"
+    }
+  ],
+  "nextOffset": 1048576
+}
+```
+
+The model can answer `AB29D575` immediately. The match starts at `541918`. The separate `nextOffset` lets the model search the rest of the manifest if needed.
+
+</details>
 
 ## Quick start
 
-This is an independent library. Build the snapshot from this checkout once to make it available in your local Maven repository.
+**Java 21+ · Spring AI 2.1.0 · Spring Boot 4.2.0**
+
+This independent starter supports `call()` and `stream()` with Java tools, functions and MCP callbacks. Build the snapshot from this checkout once to make it available in your local Maven repository.
 
 ```sh
 sh mvnw clean install
@@ -81,9 +169,29 @@ On requests with tools, the starter reserves two names. A conflicting tool fails
 
 Both run inside the application. Each accepts at most 65,536 UTF-16 units of serialized arguments. Neither needs filesystem or database credentials from the model.
 
-## What the model sees
+## Architecture
 
-A shortened example of a stored result follows.
+`ToolResultAdvisor` installs both retrieval tools before the Spring AI tool loop starts. The existing `ToolCallingManager` executes the tools. Its decorator passes the latest response batch to `ToolResultProcessor` before the next model call.
+
+![ChatClient uses ToolResultAdvisor. The processor saves large results through ToolResultStore. Read and grep resolve the same scoped keys for local files and PostgreSQL.](docs/images/tool-result-architecture.svg)
+
+A result stays inline when it fits both the individual and batch budgets. For larger batches, the processor reserves space for references before it writes anything. The original tool response still exists in application memory. A fully direct return goes straight to the caller.
+
+[Follow a request through the classes](docs/README.md#follow-one-tool-result) · [Architecture en français](docs/architecture-spring-ai-2.1.md) · [PostgreSQL operations](docs/postgresql.md)
+
+### Design choices
+
+Local agents can give a model a file path and a shell. A Spring application may serve several tenants across multiple instances. We kept the ability to revisit the original output and gave the model two operations on one authorized result.
+
+- **Preview and recovery.** [OpenClaw](research/agent-tool-outputs.md#openclaw) and [OpenCode](research/agent-tool-outputs.md#opencode) preserve the full output and show an excerpt. We keep the beginning and end when space allows. A failed save never produces a reference.
+- **Two budgets.** [Hermes Agent](research/agent-tool-outputs.md#hermes-agent) checks individual results and their combined size. We measure both in tokens, including the JSON the model will see.
+- **Targeted retrieval.** [Copilot in VS Code](research/agent-tool-outputs.md#github-copilot) makes saved JSON inspectable. [Deep Agents](research/agent-tool-outputs.md#six-autres-implémentations) supports literal search and paged reads. We use a JSON Pointer for a known field and literal matches with text offsets for unknown locations, even in a single long line.
+
+The trade-off is an extra model turn when the preview is insufficient. The same [scoped reference](#isolation-and-failure-handling) works with either backend. The application controls access and expiry. The model never needs a path, SQL or a shell.
+
+## Retrieval tools
+
+Here is a shortened response for an MCP tool that returned a large JSON document.
 
 ```json
 {
@@ -240,45 +348,34 @@ Custom `ToolResultStore` implementations should override both `read` and `openSt
 
 With a single or primary Micrometer `MeterRegistry`, Boot registers the following meters. The processor excludes tool names, references, scopes, queries and contents. A registry failure does not invalidate a successful save.
 
-| Meter | What it measures |
-| --- | --- |
-| `spring.ai.tool.result.duration` | Time per `operation`. Values are `save`, `read` and `grep`. Retrieval timing starts after argument validation and includes page rendering. |
-| `spring.ai.tool.result.storage.failures` | Storage exceptions by `operation`, either `save` or `retrieve`. Expired and unknown references are ordinary misses. |
-| `spring.ai.tool.result.stored.chars` | UTF-16 units per successful save. |
-| `spring.ai.tool.result.reduced.tokens` | Estimated difference between the original text and the preview per successful replacement. With early counting it measures only the counted prefix. |
+- `spring.ai.tool.result.duration` measures elapsed time by operation (`save`, `read` or `grep`). Retrieval timing starts after argument validation and includes page rendering.
+- `spring.ai.tool.result.storage.failures` counts storage exceptions by operation (`save` or `retrieve`). Expired and unknown references are ordinary misses.
+- `spring.ai.tool.result.stored.chars` records UTF-16 units per successful save.
+- `spring.ai.tool.result.reduced.tokens` estimates the difference between the original text and the preview per successful replacement. With early counting it measures only the counted prefix.
 
 Use provider usage counters for billing. These text estimates exclude later reads, extra turns, prompt caching and model-specific pricing.
 
 ## Performance measurements
 
-### Agent tasks
-
-We ran 168 tasks through Luna, Terra, Sol and Astra with PostgreSQL at revision `b191a07`. Each row averages three trials per model, including failures. Estimated cost includes ordinary input, cache reads and writes, output and long-context pricing for every turn.
-
-| Tracking lookup | Configuration | Exact | Tokens | Mean time | USD / 1,000 tasks |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 6 rows | Off | 12/12 | 429 | 2.33 s | 1.44 |
-| 6 rows | 512-token preview | 12/12 | 989 | 3.62 s | 3.00 |
-| 300 rows | Off | 12/12 | 8,058 | 2.30 s | 28.13 |
-| 300 rows | Compact | 12/12 | 1,735 | 4.52 s | 5.80 |
-| About 1 MiB | Off | 12/12 | 354,085 | 5.03 s | 2,456.19 |
-| About 1 MiB | 512-token preview | 12/12 | 2,811 | 4.98 s | 8.59 |
-| About 1 MiB | Compact | 12/12 | 1,737 | 4.23 s | 5.79 |
-
-Compact used 128-token previews and 256-token pages. The starter now defaults to 128 and 2,048 respectively. Compact cut estimated cost by 99.76% on the 1 MiB lookup. Small results still pay for tool definitions. Tasks requiring many pages can take longer. See [all scenarios, per-model results and pricing](docs/benchmarks.md#agent-benchmark-with-and-without-storage).
-
-The revised implementation passed [90 deterministic manifest checks](docs/benchmarks.md#deterministic-manifest-checks) on files and PostgreSQL at the current defaults. The provider measurements above remain specific to the earlier revision.
+The [agent comparison](#tokens-cost-and-completion-time) measures complete tasks with remote models. The tests below isolate storage and retrieval with a scripted model.
 
 ### PostgreSQL replay
 
-In 5,760 scripted calls against PostgreSQL 17.12, each 321,150-byte result required four pool checkouts at `9caf5d0` and three with the revised implementation. These local runs exclude inference.
+We replayed 5,760 calls on PostgreSQL 17.12. Each call saved a 321,150-byte log, searched for a late match and read its context. The revised code used three pool checkouts per call, down from four at `9caf5d0`.
 
-| Clients | Calls/s before → after | Mean grep before → after | p99 before → after |
-| ---: | ---: | ---: | ---: |
-| 8 | 284.12 → 258.14 | 5.91 → 3.78 ms | 85.50 → 107.41 ms |
-| 24 | 245.43 → 264.59 | 24.49 → 15.22 ms | 557.77 → 246.54 ms |
+| 8 clients | Before | After |
+| --- | ---: | ---: |
+| Calls/s | 284.12 | 258.14 |
+| Mean grep | 5.91 ms | 3.78 ms |
+| p99 latency | 85.50 ms | 107.41 ms |
 
-Throughput fell 9.1% at eight clients and rose 7.8% at 24. The revised version was faster in three of six paired rounds at each concurrency. See [test conditions and phase timings](docs/benchmarks.md#postgresql-literal-search), [file and JDBC comparisons](docs/benchmarks.md#concurrent-replay) and [operating guidance](docs/postgresql.md).
+| 24 clients | Before | After |
+| --- | ---: | ---: |
+| Calls/s | 245.43 | 264.59 |
+| Mean grep | 24.49 ms | 15.22 ms |
+| p99 latency | 557.77 ms | 246.54 ms |
+
+Throughput fell 9.1% at eight clients and rose 7.8% at 24. The revised version was faster in three of six paired rounds at each concurrency. See [test conditions and phase timings](docs/benchmarks.md#postgresql-literal-search) and [file and JDBC comparisons](docs/benchmarks.md#concurrent-replay).
 
 A separate [11,520-call comparison](docs/benchmarks.md#isolating-the-native-search-setting) kept the revised code fixed. Enabling `jdbc.native-search` raised throughput from 268 to 322 calls/s at eight clients and from 269 to 316 at 24. The 24-client p99 was similar at 261 and 262 ms. These measurements cover a late ASCII lookup on one host.
 
