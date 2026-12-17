@@ -22,6 +22,8 @@ final class ToolResultScanner {
 
 	private int start;
 
+	private int lookBehind;
+
 	private int offset;
 
 	private long byteOffset;
@@ -37,6 +39,19 @@ final class ToolResultScanner {
 		this.checkpoint = checkpoint;
 		this.offset = offset;
 		this.byteOffset = byteOffset;
+	}
+
+	/** Retain a bounded prefix across buffer refills, including during seek. */
+	void retainPrefix(int length) {
+		this.lookBehind = length;
+	}
+
+	String preceding() {
+		int from = Math.max(0, this.start - this.lookBehind);
+		if (from < this.start && Character.isLowSurrogate(this.window.charAt(from))) {
+			from++;
+		}
+		return this.window.substring(from, this.start);
 	}
 
 	int offset() {
@@ -153,8 +168,9 @@ final class ToolResultScanner {
 		if (available() >= length || this.exhausted) {
 			return;
 		}
-		this.window.delete(0, this.start);
-		this.start = 0;
+		int retained = Math.min(this.lookBehind, this.start);
+		this.window.delete(0, this.start - retained);
+		this.start = retained;
 		while (available() < length) {
 			int count = this.source.read(this.buffer);
 			if (count < 0) {

@@ -36,19 +36,16 @@ final class ReadToolResultCallback implements ToolCallback {
 
 	private static final ToolDefinition DEFINITION = ToolDefinition.builder()
 		.name(NAME)
-		.description(
-				"Read a saved tool result without repeating its action. Start at offset 0. Continue with nextOffset. "
-						+ "Optional JSON Pointer selects a subtree first. An optional literal query starts the page at the next match. "
-						+ "If searching returns only nextOffset, repeat the query there.")
-		.inputSchema(
-				"""
-						{"type":"object","properties":{
-						  "ref":{"type":"string","description":"Reference from a truncated result"},
-						  "offset":{"type":"integer","minimum":0,"description":"Use nextOffset from the previous page"},
-						  "query":{"type":"string","maxLength":1024,"description":"Case-sensitive literal, up to 1024 UTF-16 units"},
-						  "pointer":{"type":"string","maxLength":4096,"description":"JSON Pointer, e.g. /structuredContent/orders/5"}
-						},"required":["ref"],"additionalProperties":false}
-						""")
+		.description("Read a passage from a saved result at an offset (default 0) or the next literal match. "
+				+ "Resume at nextOffset. Repeat the query only if no content was returned.")
+		.inputSchema("""
+				{"type":"object","properties":{
+				  "ref":{"type":"string","description":"Saved result reference"},
+				  "offset":{"type":"integer","minimum":0,"description":"UTF-16 position"},
+				  "query":{"type":"string","maxLength":1024,"description":"Case-sensitive literal"},
+				  "pointer":{"type":"string","maxLength":4096,"description":"JSON Pointer to subtree"}
+				},"required":["ref"],"additionalProperties":false}
+				""")
 		.build();
 
 	private final String scope;
@@ -148,44 +145,54 @@ final class ReadToolResultCallback implements ToolCallback {
 				|| !StandardCharsets.UTF_8.newEncoder().canEncode(query)) {
 			return ToolResultText.error("Expected a literal query of 1 to 1024 UTF-16 units");
 		}
+		GrepContext context;
+		try {
+			context = grep ? GrepContext.from(args) : GrepContext.NONE;
+		}
+		catch (IllegalArgumentException ex) {
+			return ToolResultText.error(ex.getMessage());
+		}
 		var key = key(ref);
+		var request = new Retrieval(offset, pointer, query, grep, context);
 		if (this.metrics == null) {
-			return retrieve(key, offset, pointer, query, grep);
+			return retrieve(key, request);
 		}
 		long start = System.nanoTime();
 		try {
-			return retrieve(key, offset, pointer, query, grep);
+			return retrieve(key, request);
 		}
 		finally {
 			this.metrics.recordRetrieval(start, grep);
 		}
 	}
 
-	private String retrieve(ToolResultKey key, int offset, String pointer, String query, boolean grep) {
+	private String retrieve(ToolResultKey key, Retrieval request) {
 		try {
-			if (!pointer.isEmpty()) {
-				return readSelection(key, pointer, offset, query, grep);
+			if (!request.pointer().isEmpty()) {
+				return readSelection(key, request);
 			}
-			if (!query.isEmpty() && this.store instanceof SearchableToolResultStore searchable) {
+			if (!request.query().isEmpty() && this.store instanceof SearchableToolResultStore searchable) {
 				int length = this.checkpoints.length(key);
-				if (offset <= length) {
+				if (request.offset() <= length) {
 					var search = new ToolResultSearch(this.text, this.pageTokens, this.maxScanChars);
-					var result = search.search(searchable, key, query, offset, length, grep);
+					var result = search.search(searchable, key, request.query(), request.offset(), length,
+							request.grep(), request.context());
 					if (result.isPresent()) {
 						return rememberPage(key, result.get());
 					}
 				}
 			}
-			return scanRaw(key, offset, query, grep);
+			return scanRaw(key, request);
 		}
 		catch (IOException | RuntimeException ex) {
 			return unavailable(ex);
 		}
 	}
 
-	private String scanRaw(ToolResultKey key, int offset, String query, boolean grep) throws IOException {
-		var origin = this.checkpoints.floor(key, offset);
-		if (query.isEmpty() && origin.offset() == offset) {
+	private String scanRaw(ToolResultKey key, Retrieval request) throws IOException {
+		int offset = request.offset();
+		var origin = this.checkpoints.floor(key, Math.max(0, offset - request.context().prefixLength()));
+		if (request.query().isEmpty() && origin.offset() == offset) {
 			return readPage(key, offset, origin.byteOffset());
 		}
 		try (var stream = this.store.openStream(key, origin.byteOffset()).orElse(null)) {
@@ -195,18 +202,17 @@ final class ReadToolResultCallback implements ToolCallback {
 			var source = new InputStreamReader(stream, StandardCharsets.UTF_8.newDecoder());
 			var scanner = new ToolResultScanner(source, origin.offset(), origin.byteOffset(),
 					(units, bytes) -> this.checkpoints.remember(key, units, bytes));
-			return scan(key, scanner, offset, query, grep, true);
+			return scan(key, scanner, request, true);
 		}
 	}
 
 	// A JSON selection has its own offsets. Never apply or populate raw byte hints.
-	private String readSelection(ToolResultKey key, String pointer, int offset, String query, boolean grep)
-			throws IOException {
+	private String readSelection(ToolResultKey key, Retrieval request) throws IOException {
 		try (InputStream stream = this.store.openStream(key, 0).orElse(null)) {
 			if (stream == null) {
 				return ToolResultText.error("Unknown or expired reference");
 			}
-			JsonNode selected = ToolResultText.JSON.reader().at(pointer).readTree(stream);
+			JsonNode selected = ToolResultText.JSON.reader().at(request.pointer()).readTree(stream);
 			if (selected == null || selected.isMissingNode()) {
 				return ToolResultText.error("JSON Pointer not found");
 			}
@@ -214,7 +220,7 @@ final class ReadToolResultCallback implements ToolCallback {
 			if (value.codePoints().anyMatch(c -> c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE)) {
 				return ToolResultText.error("Invalid Unicode in selected value");
 			}
-			return scan(key, new ToolResultScanner(new StringReader(value), 0, 0), offset, query, grep, false);
+			return scan(key, new ToolResultScanner(new StringReader(value), 0, 0), request, false);
 		}
 		catch (JacksonIOException ex) {
 			return unavailable(ex);
@@ -224,8 +230,12 @@ final class ReadToolResultCallback implements ToolCallback {
 		}
 	}
 
-	private String scan(ToolResultKey key, ToolResultScanner scanner, int offset, String query, boolean grep,
-			boolean raw) throws IOException {
+	private String scan(ToolResultKey key, ToolResultScanner scanner, Retrieval request, boolean raw)
+			throws IOException {
+		int offset = request.offset();
+		String query = request.query();
+		GrepContext context = request.context();
+		scanner.retainPrefix(context.prefixLength());
 		int start = scanner.offset();
 		if (!scanner.seek(offset)) {
 			return ToolResultText.error("Invalid offset");
@@ -233,8 +243,9 @@ final class ReadToolResultCallback implements ToolCallback {
 		if (raw && offset > start) {
 			this.checkpoints.remember(key, offset, scanner.byteOffset());
 		}
-		if (grep) {
-			var page = new ToolResultSearch(this.text, this.pageTokens, this.maxScanChars).search(scanner, query);
+		if (request.grep()) {
+			var page = new ToolResultSearch(this.text, this.pageTokens, this.maxScanChars).search(scanner, query,
+					context);
 			return raw ? rememberPage(key, page) : measuredPage(page.json(), page.tokens());
 		}
 		int end = scanner.endAfter(this.maxScanChars);
@@ -292,6 +303,9 @@ final class ReadToolResultCallback implements ToolCallback {
 			return new ToolResultTokenCounter.Estimate(page.tokens(), json.length());
 		}
 		return counter.estimate(json, Integer.MAX_VALUE);
+	}
+
+	private record Retrieval(int offset, String pointer, String query, boolean grep, GrepContext context) {
 	}
 
 	private record PageMeasurement(WeakReference<String> json, int tokens) {

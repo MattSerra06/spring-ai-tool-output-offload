@@ -66,6 +66,19 @@ class SearchableToolResultStoreTests {
 	}
 
 	@Test
+	void streamsWhenAStoreDoesNotImplementContextSearch() {
+		String ref = store("start\nprefix\nneedle\nsuffix\n" + "x ".repeat(512));
+		String request = ToolResultText.JSON
+			.writeValueAsString(Map.of("ref", ref, "query", "needle", "before", 1, "after", 1));
+		String page = this.reader.retrieve(request, true);
+		assertThat(ToolResultText.JSON.readTree(page).at("/matches/0/content").asString())
+			.isEqualTo("prefix\nneedle\nsuffix");
+		assertThat(this.store.searches).isZero();
+		this.store.content = null;
+		assertThat(this.reader.retrieve(request, true)).contains("expired");
+	}
+
+	@Test
 	void evictsOldLengthHintsAcrossResults() {
 		var hints = new ToolResultCheckpoints();
 		var first = this.reader.key(UUID.randomUUID());

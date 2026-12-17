@@ -213,7 +213,33 @@ To inspect the second match, call `read_tool_result` with its `offset` and the s
 | `query` | Case-sensitive literal of 1–1,024 UTF-16 units. Required for grep. On read it locates the first match. An empty read query disables search. No regular expressions or shell expansion. |
 | `offset` | Zero-based UTF-16 position in the selected text. Defaults to zero. Use offsets returned by the tools to avoid splitting a Unicode character. |
 
-**Continue a search.** Grep returns up to 20 non-overlapping matches per page, with excerpts starting at each match and limited to 96 UTF-16 units. The token budget can reduce either limit. Repeat with the same `query`, `pointer` and the search response’s `nextOffset`, even when `matches` is empty. Stop when `nextOffset` is absent.
+### Include nearby lines
+
+When the answer is on the line before or after a match, `grep_tool_result` can return it in the same call. For example, to find the request ID logged immediately before each failure, ask for one preceding line.
+
+```json
+{
+  "ref": "ac1a9c24-24b0-4077-a617-9096db4c5f49",
+  "query": "FAILED",
+  "before": 1
+}
+```
+
+```json
+{
+  "matches": [
+    {"offset": 124, "content": "request=42\nFAILED payment", "contentOffset": 113}
+  ]
+}
+```
+
+- `before` and `after` are optional integers from 0 to 5. Set both to the same number for symmetric context, like [ripgrep](https://github.com/BurntSushi/ripgrep)'s `-C`. The search remains literal and runs inside the application or database.
+- A positive count includes the matching line and up to the requested adjacent lines. `offset` always points to the match. `contentOffset` points to the beginning of the returned text in the same selection. Use either with `read_tool_result` for a longer passage.
+- The window extends at most 512 UTF-16 units on either side of the literal. Long lines and tight token budgets can shorten excerpts. Nearby matches may repeat text. Omit context if the match itself answers the question.
+
+In [scripted tests](docs/benchmarks.md#grep-with-nearby-lines) with identical tool descriptions and short prompts, fetching one preceding line saved 60% of task tokens. Adding an unnecessary line for eight matches increased usage by 12%.
+
+**Continue a search.** Grep returns up to 20 non-overlapping matches per page. With zero or omitted line counts, excerpts start at each match and span up to 96 UTF-16 units. The token budget can reduce either limit. Repeat with the same `query`, `pointer` and line counts, using the search response’s `nextOffset`, even when `matches` is empty. Stop when `nextOffset` is absent.
 
 **Continue reading.** A read page contains `offset`, `content` and an optional `nextOffset`. Keep the same pointer and omit the query once you have content. A read with a query may return only `nextOffset` if it reaches the scan limit before finding a match. Repeat the query at that offset. A final miss returns `{"error":"No match"}`. Pages can split JSON syntax.
 
@@ -356,7 +382,7 @@ On our delivery manifests, the cutoff was around **311 rows**. All ten 300-row r
 
 ### Tokens, cost and completion time
 
-We asked four models to find **one tracking code** in manifests of three sizes. Each stored lookup saved the manifest once and used one read or grep. Each row averages 12 attempts per configuration across Luna, Terra, Sol and Astra.
+The remote trials predate the optional grep line counts and revised descriptions. We asked four models to find **one tracking code** in manifests of three sizes. Each stored lookup saved the manifest once and used one read or grep. Each row averages 12 attempts per configuration across Luna, Terra, Sol and Astra.
 
 **Full** disables the starter. **Stored** uses the remote benchmark's Compact settings, with a 4,096-token threshold, 128-token previews and 256-token pages. **The 300-row savings require a lower threshold than today's default.** The larger manifests exceed both thresholds. The remote trials did not test the current 2,048-token pages with a 128-token preview.
 

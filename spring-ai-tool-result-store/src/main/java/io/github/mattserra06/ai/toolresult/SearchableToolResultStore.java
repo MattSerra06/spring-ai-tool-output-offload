@@ -32,6 +32,20 @@ public interface SearchableToolResultStore extends ToolResultStore {
 	Optional<List<Match>> search(ToolResultKey key, SearchRequest request);
 
 	/**
+	 * Find matches as in {@link #search(ToolResultKey, SearchRequest)}, additionally
+	 * including a bounded prefix in each excerpt. Match offsets still point at the
+	 * literal. Content starts at {@code max(0, offset - precedingChars)} and extends
+	 * through the ordinary excerpt. Stores without this capability use streaming.
+	 * @param key the scoped storage key
+	 * @param request the literal and the bounds of this search
+	 * @param precedingChars maximum UTF-16 units before each match
+	 * @return matching excerpts, or an empty optional to use the streaming scanner
+	 */
+	default Optional<List<Match>> searchWithContext(ToolResultKey key, SearchRequest request, int precedingChars) {
+		return Optional.empty();
+	}
+
+	/**
 	 * Search bounds in UTF-16 units. The result length is a request-local hint from a
 	 * successful save, never supplied by the model.
 	 *
@@ -66,7 +80,8 @@ public interface SearchableToolResultStore extends ToolResultStore {
 	 * A literal match and its excerpt.
 	 *
 	 * @param offset zero-based position in the original result
-	 * @param content text from the match through the excerpt limit or end of result
+	 * @param content excerpt through its limit or end of result, including the requested
+	 * prefix for {@code searchWithContext}
 	 */
 	record Match(int offset, String content) {
 	}

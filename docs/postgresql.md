@@ -34,7 +34,7 @@ For local development, set `initialize-schema: always` to run both bundled scrip
 
 ## Search a stored result
 
-Both `grep_tool_result` and `read_tool_result` with a literal `query` can use one PostgreSQL statement. The statement restricts the source to the scoped key and a live expiry. It searches `bytea` in 16 KiB steps, overlapping by the query length minus one so that matches crossing a boundary are visible. It returns offsets and bounded excerpts. The application still measures the serialized page and decides where to resume. This is a linear search within one result. No text index, extension or schema change is required.
+Both `grep_tool_result` and `read_tool_result` with a literal `query` can use one PostgreSQL statement. The statement restricts the source to the scoped key and a live expiry. It searches `bytea` in 16 KiB steps, overlapping by the query length minus one so that matches crossing a boundary are visible. It returns offsets and bounded excerpts. When grep requests nearby lines, the same statement returns up to 512 extra bytes on each side of the literal. Java selects the requested lines. There is no separate query per hit. Custom stores that only implement `search` use streaming for these requests. The application still measures the serialized page and decides where to resume. This is a linear search within one result. No text index, extension or schema change is required.
 
 The optimization requires all of the following.
 

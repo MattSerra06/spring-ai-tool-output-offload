@@ -91,6 +91,13 @@ class PostgreSqlToolResultSearchTests {
 			.contains(List.of(new Match(0, "xxx"), new Match(2, "xxx")));
 		var tail = new SearchRequest("aa", 0, SIZE, SIZE, 20, 96);
 		assertThat(store.search(key, tail)).contains(List.of(new Match(SIZE - 4, "aaaa"), new Match(SIZE - 2, "aa")));
+		assertThat(store.searchWithContext(key, fromZero, 512))
+			.contains(List.of(new Match(0, "xxx"), new Match(2, "xxxxx")));
+		assertThat(store.searchWithContext(key, exact, 4)).contains(List.of(new Match(boundary - 1, "xxxxa\u0000bc")));
+		assertThat(store.searchWithContext(key, tail, 2))
+			.contains(List.of(new Match(SIZE - 4, "xxaaaa"), new Match(SIZE - 2, "aaaa")));
+		assertThat(store.searchWithContext(key, exact, Integer.MAX_VALUE)).isEmpty();
+		assertThat(store.searchWithContext(key, exact, -1)).isEmpty();
 		jdbc.setMaxRows(1);
 		assertThat(store.search(key, tail)).isEmpty();
 	}

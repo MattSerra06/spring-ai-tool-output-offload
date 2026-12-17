@@ -76,7 +76,11 @@ sequenceDiagram
 | Search raw text | [ToolResultSearch](../spring-ai-tool-result-store/src/main/java/io/github/mattserra06/ai/toolresult/ToolResultSearch.java) tries [SearchableToolResultStore](../spring-ai-tool-result-store/src/main/java/io/github/mattserra06/ai/toolresult/SearchableToolResultStore.java) when the original length is known. A declined search resumes with the scanner. Both paths apply the same response budget. |
 | Select a JSON Pointer | `readSelection` parses the document and materializes the selected value. Offsets refer to this selection, so its positions cannot be reused for raw reads. |
 
-Continue a search with the same query and `nextOffset`. For more text around a match, call read with the match offset and omit the query. A page reduced to fit its token limit resumes at the first omitted match. See [request and response examples](../README.md#find-a-match-and-read-its-context).
+[GrepContext](../spring-ai-tool-result-store/src/main/java/io/github/mattserra06/ai/toolresult/GrepContext.java) applies the same bounded line selection to streaming and native hits. The scanner retains a prefix across buffer refills. A resumed search positions the stream early enough to include preceding lines but only checks for matches starting at the requested offset. The returned `contentOffset` can therefore precede the search offset.
+
+Line boundaries use LF and CRLF. If the bounded window contains no LF, the renderer also recognizes JSON newline escapes (`\n`) for serialized tool strings. This is a heuristic. A literal backslash followed by `n` in single-line plain text may look like a break. The renderer preserves source characters and offsets. Selecting a JSON string with `pointer` decodes it before searching.
+
+Continue a search with the same query, line counts and `nextOffset`. For more text around a match, call read with the match offset and omit the query. A page reduced to fit its token limit resumes at the first omitted match. See [request and response examples](../README.md#find-a-match-and-read-its-context).
 
 ### 4. Store and expire the text
 

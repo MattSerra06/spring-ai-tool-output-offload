@@ -1,6 +1,56 @@
 # Performance measurements
 
-[Offload thresholds](#when-does-retrieval-save-tokens) · [Agent cost and latency](#agent-benchmark-with-and-without-storage) · [API cost breakdown](#why-stored-lookups-cost-about-the-same) · [Tool text](#how-much-tool-text-reaches-the-model) · [Preview size](#choosing-a-retrieval-strategy) · [PostgreSQL search](#postgresql-literal-search) · [Pool and compression](#postgresql-under-load)
+[Grep context](#grep-with-nearby-lines) · [Offload thresholds](#when-does-retrieval-save-tokens) · [Agent cost and latency](#agent-benchmark-with-and-without-storage) · [API cost breakdown](#why-stored-lookups-cost-about-the-same) · [Tool text](#how-much-tool-text-reaches-the-model) · [Preview size](#choosing-a-retrieval-strategy) · [PostgreSQL search](#postgresql-literal-search) · [Pool and compression](#postgresql-under-load)
+
+## Grep with nearby lines
+
+Use `before` or `after` when the answer lies close to a known literal. A single grep can replace a search followed by one or more reads. For a value on the matching line, omit both options. For a long passage, read from the match directly.
+
+### Estimated tokens per task
+
+We ran **720 local scripted tasks** with Spring AI, ten synthetic logs per case, two prompt lengths and both file storage and PostgreSQL 17. Each cell averages 20 runs with a short prompt. All runs returned the expected codes and called the source tool once.
+
+| Evidence needed | Original | Same strategy¹ | With context² |
+| --- | ---: | ---: | ---: |
+| Small inline result | 1,155 | 1,077 | 1,077 |
+| One code at the match | 1,893 | 1,777 | 1,778 |
+| One line after the match | 3,793 | 3,678 | 1,802 |
+| One line before the match | 4,704 | 4,555 | 1,802 |
+| One line before each of three matches | 8,983 | 8,820 | 1,914 |
+| Eight codes on matching lines | 2,190 | 2,071 | 2,316 |
+
+¹ The original uses the tool definitions at `dbfbe5b`. The middle column repeats the original tool calls with the new definitions. The full set of schemas in this fixture dropped from 402 to 363 estimated tokens per request. This accounts for the savings on small inline results.
+
+² The final column uses the new definitions and requests one adjacent line where indicated. The first two controls keep the same calls. The last case deliberately requests an unnecessary following line. Small variations come from random reference IDs.
+
+### Effect of the extra line alone
+
+Both sides here use identical tool definitions. Negative changes mean fewer total tokens. We appended 4,096 single-token words to the longer prompts, repeated at every turn.
+
+| Evidence | Model calls | Short prompt | Longer prompt |
+| --- | ---: | ---: | ---: |
+| Following line | 3 → 3 | −51.0% | −11.7% |
+| Preceding line | 4 → 3 | −60.4% | −32.7% |
+| Three preceding lines at separate matches | 4 → 3 | −78.3% | −43.6% |
+| Extra line at eight matches | 3 → 3 | +11.8% | +1.7% |
+
+For the following line the original strategy used `read_tool_result` with a literal query, returning up to 2,048 tokens. For preceding lines it used grep followed by reads starting 256 UTF-16 units before each hit. All three reads in the multiple-match case were requested in one model turn. The shorter excerpt helped even when the number of calls stayed the same.
+
+We used the default 8,192-token threshold and 128-token preview. The log tool returned a serialized string with escaped newlines, about 151 KB for 1,800 lines or 799 bytes for the nine-line inline control. The local HTTP endpoint followed a fixed strategy. CL100K_BASE estimates cover serialized messages, tool definitions and assistant responses at every turn. No remote model chose the tools. These measurements do not establish provider charges, cache behavior, accuracy on real tasks or end-to-end response time.
+
+### Local retrieval time
+
+Median milliseconds per retrieval sequence, including all requested reads. Each cell compares the original strategy and implementation with the last column above. The source result was already stored. The timer excludes writes, model calls and HTTP transport.
+
+| Evidence | Files, ms | PostgreSQL, ms |
+| --- | ---: | ---: |
+| Code at match | 0.164 → 0.171 | 0.594 → 0.559 |
+| Following line | 0.220 → 0.176 | 0.679 → 0.566 |
+| Preceding line | 0.329 → 0.174 | 1.158 → 0.560 |
+| Three separate matches | 0.689 → 0.188 | 2.349 → 0.602 |
+| Unnecessary context at eight matches | 0.182 → 0.229 | 0.684 → 0.695 |
+
+We measured 16,000 sequences in four JVMs in original, new, new, original order. Each JVM used 30 warm-up rounds and 40 measured rounds per backend, with ten seeds for each of five cases in shuffled order. Each median covers 800 sequences. PostgreSQL used uncompressed ASCII data and native search on the same host. Small differences were sensitive to warm-up. The clearest benefit came from avoiding additional reads.
 
 ## PostgreSQL literal search
 
@@ -226,7 +276,7 @@ The 467 calls cost an estimated USD 35.4134. A separate Luna setup call (108 inp
 
 ### When does retrieval save tokens?
 
-An extra model call repeats the prompt, tool definitions and history. A single grep usually returns less text than a read starting at the same match. The longer the repeated context, the larger a result needs to be for either tool to save tokens.
+The threshold measurements used the original read and grep descriptions, before line context was added. An extra model call repeats the prompt, tool definitions and history. A single grep usually returns less text than a read starting at the same match. The longer the repeated context, the larger a result needs to be for either tool to save tokens.
 
 We compared storage with **keeping the result inline while the starter is enabled**. Each cell below gives the **first tested mean result size** at which retrieval used fewer total tokens per task. The values in parentheses mark the first tested size with at least **25% savings**. This second measure distinguishes a small gain from a substantial one. Both numbers refer to estimated tokens in the original tool result.
 

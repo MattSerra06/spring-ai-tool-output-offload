@@ -159,15 +159,22 @@ public final class JdbcToolResultStore implements SearchableToolResultStore {
 	 */
 	@Override
 	public Optional<List<Match>> search(ToolResultKey key, SearchRequest request) {
+		return searchWithContext(key, request, 0);
+	}
+
+	@Override
+	public Optional<List<Match>> searchWithContext(ToolResultKey key, SearchRequest request, int precedingChars) {
 		// A short result fits in one ordinary read. Bound the work of the recursive
 		// query independently of application overrides and avoid long bytea needles.
 		if (!this.nativeSearch || request.resultLength() - request.offset() <= INITIAL_CHUNK_SIZE
 				|| request.maxScanChars() > 4 * 1024 * 1024 || request.query().length() > 32
-				|| request.maxMatches() > 20 || request.excerptLength() > INITIAL_CHUNK_SIZE
+				|| request.maxMatches() > 20 || precedingChars < 0
+				|| precedingChars > INITIAL_CHUNK_SIZE - request.excerptLength()
 				|| !StandardCharsets.UTF_8.newEncoder().canEncode(request.query())) {
 			return Optional.empty();
 		}
-		return execute(() -> PostgreSqlToolResultSearch.search(this.jdbc, key, request, this.clock.millis()));
+		return execute(
+				() -> PostgreSqlToolResultSearch.search(this.jdbc, key, request, this.clock.millis(), precedingChars));
 	}
 
 	@Override

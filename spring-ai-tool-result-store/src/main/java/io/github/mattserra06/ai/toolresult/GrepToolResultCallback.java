@@ -11,18 +11,18 @@ final class GrepToolResultCallback implements ToolCallback {
 
 	private static final ToolDefinition DEFINITION = ToolDefinition.builder()
 		.name(NAME)
-		.description("Find non-overlapping literal matches in a saved tool result. "
-				+ "Pass a match offset to read_tool_result for more context. "
-				+ "Continue searching with nextOffset even if matches is empty. Keep the same query and pointer.")
-		.inputSchema(
-				"""
-						{"type":"object","properties":{
-						  "ref":{"type":"string","description":"Reference from a truncated result"},
-						  "query":{"type":"string","minLength":1,"maxLength":1024,"description":"Case-sensitive literal, up to 1024 UTF-16 units"},
-						  "offset":{"type":"integer","minimum":0,"description":"Use nextOffset to continue searching"},
-						  "pointer":{"type":"string","maxLength":4096,"description":"Select a JSON subtree before searching"}
-						},"required":["ref","query"],"additionalProperties":false}
-						""")
+		.description("Find literal matches with offsets and short excerpts. " + "Set before/after for adjacent lines. "
+				+ "Resume with nextOffset even on empty pages. Keep query and pointer.")
+		.inputSchema("""
+				{"type":"object","properties":{
+				  "ref":{"type":"string","description":"Saved result reference"},
+				  "query":{"type":"string","minLength":1,"maxLength":1024,"description":"Case-sensitive literal"},
+				  "offset":{"type":"integer","minimum":0,"description":"UTF-16 position"},
+				  "before":{"type":"integer","minimum":0,"maximum":5},
+				  "after":{"type":"integer","minimum":0,"maximum":5},
+				  "pointer":{"type":"string","maxLength":4096,"description":"JSON Pointer to subtree"}
+				},"required":["ref","query"],"additionalProperties":false}
+				""")
 		.build();
 
 	private final ReadToolResultCallback reader;

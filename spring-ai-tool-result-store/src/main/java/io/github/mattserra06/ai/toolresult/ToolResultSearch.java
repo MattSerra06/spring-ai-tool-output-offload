@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import io.github.mattserra06.ai.toolresult.GrepContext.Excerpt;
 import io.github.mattserra06.ai.toolresult.SearchableToolResultStore.Match;
 import io.github.mattserra06.ai.toolresult.SearchableToolResultStore.SearchRequest;
 
@@ -18,8 +19,6 @@ import io.github.mattserra06.ai.toolresult.SearchableToolResultStore.SearchReque
 final class ToolResultSearch {
 
 	private static final int MAX_MATCHES = 20;
-
-	private static final int SNIPPET_LENGTH = 96;
 
 	private final ToolResultText text;
 
@@ -33,40 +32,48 @@ final class ToolResultSearch {
 		this.maxScanChars = maxScanChars;
 	}
 
-	Page search(ToolResultScanner scanner, String query) throws IOException {
+	Page search(ToolResultScanner scanner, String query, GrepContext context) throws IOException {
 		int end = scanner.endAfter(this.maxScanChars);
-		var matches = new ArrayList<Match>();
+		var matches = new ArrayList<Excerpt>();
 		var positions = new LinkedHashMap<Integer, Long>();
 		var literal = new ToolResultScanner.Literal(query);
 		while (matches.size() < MAX_MATCHES && scanner.find(literal, end)) {
 			positions.put(scanner.offset(), scanner.byteOffset());
-			matches.add(new Match(scanner.offset(), scanner.peek(SNIPPET_LENGTH)));
+			String prefix = scanner.preceding();
+			String excerpt = scanner.peek(context.excerptLength(query.length()));
+			matches.add(context.excerpt(scanner.offset(), prefix + excerpt, prefix.length(), query.length()));
 			scanner.advance(query.length());
 		}
 		Integer next = scanner.hasMore() ? scanner.offset() : null;
 		if (next != null) {
 			positions.put(next, scanner.byteOffset());
 		}
-		return fit(matches, next, positions);
+		return fit(matches, next, positions, query.length());
 	}
 
 	Optional<Page> search(SearchableToolResultStore store, ToolResultKey key, String query, int offset, int length,
-			boolean grep) {
-		int excerpt = grep ? SNIPPET_LENGTH : (int) Math.min(Integer.MAX_VALUE, 4L * this.pageTokens + 2);
+			boolean grep, GrepContext context) {
+		int excerpt = grep ? context.excerptLength(query.length())
+				: (int) Math.min(Integer.MAX_VALUE, 4L * this.pageTokens + 2);
 		var request = new SearchRequest(query, offset, length, this.maxScanChars, grep ? MAX_MATCHES : 1, excerpt);
-		return store.search(key, request).map(matches -> {
+		int prefix = context.prefixLength();
+		var result = prefix == 0 ? store.search(key, request) : store.searchWithContext(key, request, prefix);
+		return result.map(matches -> {
 			Integer next = continuation(request, matches);
 			if (!grep) {
 				return readFirst(matches, next);
 			}
 			var positions = new LinkedHashMap<Integer, Long>();
+			var excerpts = new ArrayList<Excerpt>(matches.size());
 			for (Match match : matches) {
+				excerpts.add(context.excerpt(match.offset(), match.content(), Math.min(prefix, match.offset()),
+						query.length()));
 				positions.put(match.offset(), (long) match.offset());
 			}
 			if (next != null) {
 				positions.put(next, next.longValue());
 			}
-			return fit(new ArrayList<>(matches), next, positions);
+			return fit(excerpts, next, positions, query.length());
 		});
 	}
 
@@ -97,7 +104,7 @@ final class ToolResultSearch {
 		return new Page(page.json(), Map.of(after, (long) after), page.tokens());
 	}
 
-	private Page fit(List<Match> matches, Integer next, Map<Integer, Long> positions) {
+	private Page fit(List<Excerpt> matches, Integer next, Map<Integer, Long> positions, int queryLength) {
 		// Measure the serialized response, including escaped characters. Reduce the
 		// number of matches first, then the excerpt of a single expensive match.
 		while (true) {
@@ -112,12 +119,7 @@ final class ToolResultSearch {
 				matches.subList(keep, matches.size()).clear();
 			}
 			else if (!matches.isEmpty() && !matches.getFirst().content().isEmpty()) {
-				Match match = matches.getFirst();
-				int length = match.content().length() / 2;
-				if (length > 0 && Character.isHighSurrogate(match.content().charAt(length - 1))) {
-					length--;
-				}
-				matches.set(0, new Match(match.offset(), match.content().substring(0, length)));
+				matches.set(0, matches.getFirst().shorter(queryLength));
 			}
 			else {
 				return new Page(ToolResultText.error("Token budget too small"), Map.of(), -1);
@@ -125,7 +127,7 @@ final class ToolResultSearch {
 		}
 	}
 
-	private static String render(List<Match> matches, Integer next) {
+	private static String render(List<Excerpt> matches, Integer next) {
 		var fields = new LinkedHashMap<String, Object>();
 		fields.put("matches", matches);
 		if (next != null) {

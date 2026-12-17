@@ -4,7 +4,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -41,8 +42,9 @@ class PostgreSqlRetrievalTests {
 
 	private static final JsonMapper JSON = new JsonMapper();
 
-	@Test
-	void searchesTheSavedResultAndReadsAtTheMatchWithoutStreaming() {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void searchesTheSavedResultAndReadsAtTheMatchWithoutStreaming(boolean includeContext) {
 		var source = new DriverManagerDataSource(System.getenv("TOOL_RESULTS_TEST_POSTGRES_URL"),
 				System.getenv("TOOL_RESULTS_TEST_POSTGRES_USER"), System.getenv("TOOL_RESULTS_TEST_POSTGRES_PASSWORD"));
 		new TransactionTemplate(new JdbcTransactionManager(source)).executeWithoutResult(status -> {
@@ -56,14 +58,19 @@ class PostgreSqlRetrievalTests {
 			var store = spy(new JdbcToolResultStore(source));
 			var processor = new ToolResultProcessor(store, new JTokkitTokenCountEstimator(),
 					ToolResultLimits.defaults());
-			var client = ChatClient.builder(new LookupModel())
+			var client = ChatClient.builder(new LookupModel(includeContext))
 				.defaultAdvisors(ToolResultAdvisor.builder(processor).build())
 				.build();
 			var orders = new Orders();
 			assertThat(client.prompt().user("Find the failed order").tools(orders).call().content())
 				.isEqualTo("failed order 42");
 			assertThat(orders.calls.get()).isOne();
-			verify(store).search(any(), any());
+			if (includeContext) {
+				verify(store).searchWithContext(any(), any(), anyInt());
+			}
+			else {
+				verify(store).search(any(), any());
+			}
 			verify(store).read(any(), anyLong(), anyInt());
 			verify(store, never()).openStream(any(), anyLong());
 		});
@@ -84,7 +91,13 @@ class PostgreSqlRetrievalTests {
 	// Follow the model-visible reference and offset without accessing the stored text.
 	private static final class LookupModel implements ChatModel {
 
+		private final boolean includeContext;
+
 		private String reference;
+
+		LookupModel(boolean includeContext) {
+			this.includeContext = includeContext;
+		}
 
 		@Override
 		public ChatOptions getOptions() {
@@ -101,11 +114,16 @@ class PostgreSqlRetrievalTests {
 			return switch (row.name()) {
 				case "orders" -> {
 					this.reference = data.get("ref").asString();
-					yield invoke("grep_tool_result", Map.of("ref", this.reference, "query", "failed"));
+					yield invoke("grep_tool_result",
+							Map.of("ref", this.reference, "query", "failed", "before", this.includeContext ? 1 : 0));
 				}
 				case "grep_tool_result" -> {
 					int offset = data.at("/matches/0/offset").asInt();
 					assertThat(offset).isGreaterThan(65536);
+					if (this.includeContext) {
+						assertThat(data.at("/matches/0/content").asString()).startsWith("paid\\nfailed order 42");
+						assertThat(data.at("/matches/0/contentOffset").asInt()).isEqualTo(offset - 6);
+					}
 					yield invoke("read_tool_result", Map.of("ref", this.reference, "offset", offset));
 				}
 				case "read_tool_result" -> {

@@ -38,7 +38,7 @@ final class PostgreSqlToolResultSearch {
 			        OFFSET 0
 			    ) step
 			)
-			SELECT hit, SUBSTRING(CONTENT FROM hit + 1 FOR ?) AS excerpt
+			SELECT hit, SUBSTRING(CONTENT FROM hit + 1 - ? FOR ?) AS excerpt
 			FROM source LEFT JOIN scan ON hit IS NOT NULL ORDER BY hit
 			""";
 
@@ -46,6 +46,11 @@ final class PostgreSqlToolResultSearch {
 	}
 
 	static Optional<List<Match>> search(JdbcTemplate jdbc, ToolResultKey key, SearchRequest request, long nowMillis) {
+		return search(jdbc, key, request, nowMillis, 0);
+	}
+
+	static Optional<List<Match>> search(JdbcTemplate jdbc, ToolResultKey key, SearchRequest request, long nowMillis,
+			int precedingChars) {
 		return jdbc.execute((ConnectionCallback<Optional<List<Match>>>) connection -> {
 			if (!"PostgreSQL".equals(connection.getMetaData().getDatabaseProductName())) {
 				return Optional.empty();
@@ -64,7 +69,9 @@ final class PostgreSqlToolResultSearch {
 				statement.setInt(5, request.resultLength());
 				statement.setInt(6, request.offset());
 				statement.setInt(7, request.maxMatches());
-				statement.setInt(8, request.excerptLength());
+				// PostgreSQL clips a start below one while keeping the end fixed.
+				statement.setInt(8, precedingChars);
+				statement.setInt(9, request.excerptLength() + precedingChars);
 				try (var rows = statement.executeQuery()) {
 					// The left join returns one null hit for a valid miss and no rows
 					// when the source is missing, expired or requires the Java scanner.

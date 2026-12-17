@@ -222,6 +222,122 @@ class ToolResultSearchTests {
 		assertThat(this.grep.call(input(0, "abc", ""))).contains("expired");
 	}
 
+	@Test
+	void acceptsOnlyBoundedIntegerLineCountsBeforeOpeningTheStore() {
+		for (String value : new String[] { "-1", "6", "1.5", "2147483648", "true", "\"1\"" }) {
+			for (String field : new String[] { "before", "after" }) {
+				String request = """
+						{"ref":"%s","query":"needle","%s":%s}
+						""".formatted(this.ref, field, value);
+				assertThat(this.grep.call(request)).contains("integers from 0 to 5");
+			}
+		}
+		assertThat(this.store.loads).isZero();
+	}
+
+	@Test
+	void keepsPlainGrepUnchangedWhenLineCountsAreNullOrZero() {
+		this.store.source = "prefix needle" + "x".repeat(150);
+		String plain = this.grep.call(input(0, "needle", ""));
+		assertThat(plain).isEqualTo(context(0, 0, 0));
+		assertThat(plain).isEqualTo(this.grep.call("""
+				{"ref":"%s","query":"needle","before":null,"after":null}
+				""".formatted(this.ref)));
+		var hit = parse(plain).at("/matches/0");
+		assertThat(hit.has("contentOffset")).isFalse();
+		assertThat(hit.get("content").asString()).isEqualTo("needle" + "x".repeat(90));
+	}
+
+	@Test
+	void includesTheMatchingLineAndPreservesTheLiteralOffsetAcrossRefills() {
+		String prefix = "x".repeat(16378) + "\r\n";
+		String lines = "é🚀\r\nsee needle here\r\ndétails";
+		this.store.source = prefix + lines + "\r\nignored";
+		int offset = this.store.source.indexOf("needle");
+		// Prime an exact match checkpoint. Context still needs the earlier text.
+		parse(this.grep.call(input(0, "needle", "")));
+		var hit = parse(context(offset, 1, 1)).at("/matches/0");
+		assertThat(hit.get("offset").asInt()).isEqualTo(offset);
+		assertThat(hit.get("contentOffset").asInt()).isEqualTo(prefix.length());
+		assertThat(hit.get("content").asString()).isEqualTo(lines);
+		assertThat(parse(this.reader.call(input(offset, "", ""))).get("content").asString()).startsWith("needle");
+		assertThat(parse(context(offset, 0, 1)).at("/matches/0/content").asString())
+			.isEqualTo("see needle here\r\ndétails");
+		assertThat(parse(context(offset, 1, 0)).at("/matches/0/content").asString())
+			.isEqualTo("é🚀\r\nsee needle here");
+	}
+
+	@Test
+	void preservesEscapesInSerializedStringsAndUsesDecodedOffsetsForJsonPointers() {
+		String log = "unrelated\npath\\name\nneedle\ntrace\nend";
+		this.store.source = ToolResultText.JSON.writeValueAsString(log);
+		var raw = parse(context(0, 1, 1)).at("/matches/0");
+		assertThat(raw.get("content").asString()).isEqualTo("path\\\\name\\nneedle\\ntrace");
+		assertThat(raw.get("offset").asInt()).isEqualTo(this.store.source.indexOf("needle"));
+		this.store.source = ToolResultText.JSON.writeValueAsString(Map.of("log", log));
+		String request = ToolResultText.JSON
+			.writeValueAsString(Map.of("ref", this.ref, "query", "needle", "pointer", "/log", "before", 1, "after", 1));
+		var selected = parse(this.grep.call(request)).at("/matches/0");
+		assertThat(selected.get("content").asString()).isEqualTo("path\\name\nneedle\ntrace");
+		assertThat(selected.get("contentOffset").asInt()).isEqualTo(log.indexOf("path"));
+		assertThat(selected.get("offset").asInt()).isEqualTo(log.indexOf("needle"));
+	}
+
+	@Test
+	void recognizesEscapedCrLfWithoutDroppingALiteralBackslash() {
+		this.store.source = ToolResultText.JSON.writeValueAsString("start\r\nneedle\r\nnext\r\nlast");
+		assertThat(parse(context(0, 0, 1)).at("/matches/0/content").asString()).isEqualTo("needle\\r\\nnext");
+		this.store.source = ToolResultText.JSON.writeValueAsString("start\nneedle\npath\\r\nlast");
+		assertThat(parse(context(0, 0, 1)).at("/matches/0/content").asString()).isEqualTo("needle\\npath\\\\r");
+	}
+
+	@Test
+	void keepsLookaheadOutsideTheScanBudgetAndResumesWithEarlierLines() {
+		this.store.source = "one\ntwo\nneedle\nthree\nfour";
+		var limited = new GrepToolResultCallback(new ReadToolResultCallback("scope", this.store, TEXT, 128, 8));
+		var first = parse(limited.call(contextInput(0, 1, 1)));
+		assertThat(first.get("matches").size()).isZero();
+		assertThat(first.get("nextOffset").asInt()).isEqualTo(8);
+		var next = parse(limited.call(contextInput(8, 1, 1)));
+		assertThat(next.at("/matches/0/content").asString()).isEqualTo("two\nneedle\nthree");
+		assertThat(next.at("/matches/0/offset").asInt()).isEqualTo(8);
+		assertThat(next.get("nextOffset").asInt()).isEqualTo(16);
+	}
+
+	@Test
+	void shrinksContextAroundTheMatchAndPaginatesWithoutSkippingHits() {
+		String block = "🚀".repeat(300) + "needle" + "界".repeat(300) + "\n";
+		this.store.source = block.repeat(23);
+		int offset = 0;
+		int count = 0;
+		do {
+			var page = parse(context(offset, 5, 5));
+			for (var hit : page.get("matches")) {
+				int expected = block.length() * count++ + 600;
+				assertThat(hit.get("offset").asInt()).isEqualTo(expected);
+				int start = hit.get("contentOffset").asInt();
+				String content = hit.get("content").asString();
+				assertThat(content).contains("needle");
+				assertThat(this.store.source.substring(start)).startsWith(content);
+				assertThat(StandardCharsets.UTF_8.newEncoder().canEncode(content)).isTrue();
+			}
+			int next = page.path("nextOffset").asInt(-1);
+			assertThat(next == -1 || next > offset).isTrue();
+			offset = next;
+		}
+		while (offset >= 0);
+		assertThat(count).isEqualTo(23);
+	}
+
+	private String context(int offset, int before, int after) {
+		return this.grep.call(contextInput(offset, before, after));
+	}
+
+	private String contextInput(int offset, int before, int after) {
+		return ToolResultText.JSON.writeValueAsString(
+				Map.of("ref", this.ref, "offset", offset, "query", "needle", "before", before, "after", after));
+	}
+
 	private JsonNode parse(String json) {
 		assertThat(TEXT.count(json)).isLessThanOrEqualTo(128);
 		assertThat(json).doesNotContain("\"error\"");
