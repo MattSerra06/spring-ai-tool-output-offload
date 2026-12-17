@@ -12,17 +12,17 @@ final class GrepToolResultCallback implements ToolCallback {
 	private static final ToolDefinition DEFINITION = ToolDefinition.builder()
 		.name(NAME)
 		.description("Find case-sensitive literals. before/after add lines. "
-				+ "offset marks a hit, contentOffset starts the excerpt. "
+				+ "offset marks hits, contentOffset starts excerpts. "
 				+ "Reuse filters at nextOffset even on empty pages.")
 		.inputSchema("""
 				{"type":"object","properties":{
-				  "ref":{"type":"string","description":"Saved result reference"},
+				  "ref":{"type":"string","description":"Result reference"},
 				  "query":{"type":"string","minLength":1,"maxLength":1024},
 				  "offset":{"type":"integer","minimum":0,"description":"UTF-16 position"},
 				  "before":{"type":"integer","minimum":0,"maximum":5},
 				  "after":{"type":"integer","minimum":0,"maximum":5},
-				  "group":{"type":"boolean","description":"Merge overlapping line context and list hit offsets"},
-				  "pointer":{"type":"string","maxLength":4096,"description":"JSON Pointer"}
+				  "group":{"type":"boolean","description":"Merge overlaps, listing offsets"},
+				  "pointer":{"type":"string","maxLength":4096,"description":"JSON Pointer. Omit for text."}
 				},"required":["ref","query"],"additionalProperties":false}
 				""")
 		.build();
