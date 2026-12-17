@@ -14,7 +14,8 @@ import io.github.mattserra06.ai.toolresult.ToolResultLimits;
  * @param enabled enable automatic result storage and retrieval
  * @param type select local files or JDBC, preferring JDBC when its module is installed
  * @param maxResultTokens threshold for a single tool response
- * @param maxBatchTokens combined threshold for a model's batch of tool calls
+ * @param maxBatchTokens combined threshold for one batch of tool calls, defaulting to the
+ * larger of 16384 and maxResultTokens
  * @param previewTokens maximum tokens in a reference and its excerpt, defaulting to 128
  * @param pageTokens maximum tokens returned by each read
  * @param timeToLive retention period from the original write
@@ -25,16 +26,16 @@ import io.github.mattserra06.ai.toolresult.ToolResultLimits;
  */
 @ConfigurationProperties(ToolResultStoreProperties.PREFIX)
 public record ToolResultStoreProperties(@DefaultValue("true") boolean enabled, @DefaultValue("auto") Type type,
-		@DefaultValue("4096") int maxResultTokens, Integer maxBatchTokens, Integer previewTokens, Integer pageTokens,
-		@DefaultValue("1h") Duration timeToLive, @DefaultValue("10m") Duration cleanupInterval, Path directory,
-		@DefaultValue("1048576") int maxScanChars) {
+		@DefaultValue("" + ToolResultLimits.DEFAULT_MAX_RESULT_TOKENS) int maxResultTokens, Integer maxBatchTokens,
+		Integer previewTokens, Integer pageTokens, @DefaultValue("1h") Duration timeToLive,
+		@DefaultValue("10m") Duration cleanupInterval, Path directory, @DefaultValue("1048576") int maxScanChars) {
 
 	public static final String PREFIX = "spring.ai.tool-result-store";
 
 	/** Derive unset batch and page budgets from the individual ceiling. */
 	public ToolResultStoreProperties {
 		if (maxBatchTokens == null) {
-			maxBatchTokens = Math.max(8192, maxResultTokens);
+			maxBatchTokens = Math.max(ToolResultLimits.DEFAULT_MAX_BATCH_TOKENS, maxResultTokens);
 		}
 		if (previewTokens == null) {
 			previewTokens = ToolResultLimits.DEFAULT_PREVIEW_TOKENS;

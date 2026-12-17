@@ -70,6 +70,29 @@ class ToolResultProcessorTests {
 	}
 
 	@Test
+	void keepsAnExactDefaultResultInlineAndStoresOneExtraToken() {
+		var processor = new ToolResultProcessor(new FileSystemToolResultStore(this.directory), ESTIMATOR,
+				ToolResultLimits.defaults());
+		var prompt = prompt(processor.reader("scope"));
+		String atLimit = " x".repeat(8192);
+		assertThat(texts(processor.process(prompt, batch(atLimit)))).containsExactly(atLimit);
+		assertThat(texts(processor.process(prompt, batch(atLimit + " x"))).getFirst()).contains("read_tool_result");
+	}
+
+	@Test
+	void enforcesTheDefaultBatchBudgetEvenWhenEachResultFits() {
+		var processor = new ToolResultProcessor(new FileSystemToolResultStore(this.directory), ESTIMATOR,
+				ToolResultLimits.defaults());
+		var prompt = prompt(processor.reader("scope"));
+		String first = " x".repeat(8192);
+		String second = " y".repeat(8191);
+		assertThat(texts(processor.process(prompt, batch(first, second, " z")))).containsExactly(first, second, " z");
+		var results = texts(processor.process(prompt, batch(first, second, " z z")));
+		assertThat(results.getFirst()).contains("read_tool_result");
+		assertThat(results.subList(1, 3)).containsExactly(second, " z z");
+	}
+
+	@Test
 	void appliesBudgetsToAnOrdinaryToolNamedToolSearchTool() {
 		var processor = processor();
 		var result = processor.process(prompt(processor.reader("a")), toolResults("toolSearchTool", " x".repeat(900)));

@@ -50,13 +50,27 @@ class ToolResultStoreAutoConfigurationTests {
 	}
 
 	@Test
-	void usesTheSamePreviewAndPageBudgetsAsManualWiring() {
+	void usesTheSameTokenBudgetsAsManualWiring() {
 		context().run(ctx -> {
 			var limits = ctx.getBean(ToolResultStoreProperties.class).limits();
 			assertThat(limits).isEqualTo(ToolResultLimits.defaults());
+			assertThat(limits.maxResultTokens()).isEqualTo(8192);
+			assertThat(limits.maxBatchTokens()).isEqualTo(16384);
 			assertThat(limits.previewTokens()).isEqualTo(128);
 			assertThat(limits.pageTokens()).isEqualTo(2048);
 		});
+	}
+
+	@Test
+	void supportsExplicitLowerThresholds() {
+		context()
+			.withPropertyValues("spring.ai.tool-result-store.max-result-tokens=4096",
+					"spring.ai.tool-result-store.max-batch-tokens=8192")
+			.run(ctx -> {
+				var limits = ctx.getBean(ToolResultStoreProperties.class).limits();
+				assertThat(limits.maxResultTokens()).isEqualTo(4096);
+				assertThat(limits.maxBatchTokens()).isEqualTo(8192);
+			});
 	}
 
 	@Test

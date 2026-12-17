@@ -2,11 +2,11 @@
 
 Keep large tool results out of the model's context without losing the original text. This independent Spring Boot starter works with Spring AI's `ChatClient`, including Java tools, functions and MCP callbacks in both `call()` and `stream()`.
 
-By default, the starter saves results over **4,096 estimated tokens** in local files or PostgreSQL. It also limits a batch to **8,192 tokens**. The model can search or read a saved result by reference without repeating the action.
+By default, the starter saves results over **8,192 estimated tokens** in local files or PostgreSQL. It also limits a batch to **16,384 tokens**. The model can search or read a saved result by reference without repeating the action.
 
 [Quick start](#quick-start) · [What the model sees](#what-the-model-sees) · [Configuration](#configuration) · [Benchmarks](#benchmarks) · [Documentation](docs/README.md)
 
-> **One tracking code, two outcomes.** Compact retrieval cut estimated API cost by 79.4% on 300 rows but added 2.22 s. On a 1 MiB manifest it cut cost by 99.76% and saved 0.80 s. [See the token counts, costs and timings](#benchmarks).
+> **One tracking code, two outcomes.** On a 1 MiB manifest, compact retrieval cut estimated API cost by 99.76% and saved 0.80 s. On 300 rows, forcing storage cut cost by 79.4% but added 2.22 s. The defaults keep that smaller result inline. [See the token counts, costs and timings](#benchmarks).
 
 ## Quick start
 
@@ -227,8 +227,8 @@ spring:
     tool-result-store:
       enabled: true
       type: auto
-      max-result-tokens: 4096
-      max-batch-tokens: 8192
+      max-result-tokens: 8192
+      max-batch-tokens: 16384
       preview-tokens: 128
       page-tokens: 2048
       max-scan-chars: 1048576
@@ -247,18 +247,20 @@ The two offload thresholds decide **when to save**. The preview and page budgets
 
 | Setting | Default |
 | --- | ---: |
-| `max-result-tokens` | 4,096 |
-| `max-batch-tokens` | 8,192 |
+| `max-result-tokens` | 8,192 |
+| `max-batch-tokens` | 16,384 |
 | `preview-tokens` | 128 |
 | `page-tokens` | 2,048 |
 
-**One result.** A 4,096-token ceiling keeps short answers available immediately and limits the space one tool can occupy. In a [local replay of the benchmark manifests](docs/benchmarks.md#offload-thresholds-and-page-size), the six-row results measured 166–167 tokens and triggered zero writes. The 300-row results measured 7,893–7,912 tokens and triggered one write each. A single long line can also exceed the ceiling.
+**One result.** A follow-up call repeats the conversation. In a [local comparison](docs/benchmarks.md#when-does-retrieval-save-tokens) with 4,096 extra prompt tokens, a single grep started saving tokens at about 5,000 result tokens. Reading a passage took about 6,700. We chose 8,192 to leave room for both paths and avoid a round trip on medium results. A short prompt and an exact search can pay off much earlier.
 
-**One batch.** The 8,192-token budget lets two full-size results through. It also catches parallel calls that would individually fit. Three 3,000-token results total 9,000. Replacing just one with a preview of up to 128 leaves at most 6,128. A batch that fits exactly stays inline if each result fits.
+**One batch.** The 16,384-token budget lets two full-size results through. Three 6,000-token results total 18,000. Replacing just one with a preview of up to 128 leaves at most 12,128. This is a guardrail for parallel calls. The single-result benchmark did not optimize the batch size.
 
-**Preview.** Most lookups need only a reference and enough context to choose the next action. In [80 scripted tasks](docs/benchmarks.md#choosing-a-retrieval-strategy), reducing the preview from 512 to 128 while keeping pages at 2,048 cut estimated cumulative input by 14–26%. All 80 returned the expected code. The budget includes the reference, tool names and JSON metadata. A tight batch may leave room only for a reference and the read tool name.
+**Upgrading.** To retain the previous behavior, set both `max-result-tokens: 4096` and `max-batch-tokens: 8192`. If you already set a batch limit below 8,192, explicitly set a result limit that fits it before upgrading.
 
-**Read and grep pages.** A 2,048-token page leaves room for a passage and still fits within half the individual ceiling. In the local replay, fetching the first 50 delivery rows required **one read at 2,048 versus seven at 256** on each of three manifests. For short lookups, try `page-tokens: 256` or use grep. Count follow-up calls before choosing a smaller page.
+**Preview.** Most lookups need only a reference and enough context to choose the next action. In [80 scripted tasks with a 4,096-token threshold](docs/benchmarks.md#choosing-a-retrieval-strategy), reducing the preview from 512 to 128 while keeping pages at 2,048 cut estimated cumulative input by 14–26%. All 80 returned the expected code. The budget includes the reference, tool names and JSON metadata. A tight batch may leave room only for a reference and the read tool name.
+
+**Read and grep pages.** A 2,048-token page leaves room for a passage and uses at most a quarter of the default individual ceiling. In the local replay, fetching the first 50 delivery rows required **one read at 2,048 versus seven at 256** on each of three manifests. For short lookups, try `page-tokens: 256` or use grep. Count follow-up calls before choosing a smaller page.
 
 ### Tuning and storage
 
@@ -346,19 +348,23 @@ Use provider usage counters for billing. These text estimates exclude later read
 
 ### When does offloading start?
 
-The starter checks estimated tool text, including JSON escaping. A single result of **4,096 tokens stays inline**. At **4,097** it is saved. Several smaller results can also trigger storage when their combined text exceeds **8,192 tokens**. For example, three 3,000-token results require one save. [See the boundary tests](docs/benchmarks.md#what-gets-stored).
+The starter counts the serialized tool text, including JSON escaping. A single result of **8,192 tokens stays inline**. At **8,193** it is saved. Results that individually fit can still trigger storage if their combined text exceeds **16,384 tokens**.
+
+On our delivery manifests, the cutoff was around **311 rows**. All ten 300-row results stayed inline. All ten 320-row results were saved. A single line of JSON can also exceed the budget.
+
+[Compare thresholds and token savings by prompt size](docs/benchmarks.md#when-does-retrieval-save-tokens) · [Check exact boundaries](docs/benchmarks.md#what-gets-stored)
 
 ### Tokens, cost and completion time
 
 We asked four models to find **one tracking code** in manifests of three sizes. Each stored lookup saved the manifest once and used one read or grep. Each row averages 12 attempts per configuration across Luna, Terra, Sol and Astra.
 
-![Compact retrieval compared with full results. At 300 rows, tokens fell 78.5%, cost fell 79.4% and time rose 2.22 seconds. At 13,650 rows, tokens fell 99.51%, cost fell 99.76% and time fell 0.80 seconds.](docs/images/lookup-metrics.svg)
+**Full** disables the starter. **Stored** uses the remote benchmark's Compact settings, with a 4,096-token threshold, 128-token previews and 256-token pages. **The 300-row savings require a lower threshold than today's default.** The larger manifests exceed both thresholds. The remote trials did not test the current 2,048-token pages with a 128-token preview.
 
-**Full** sends the entire result with the starter disabled. **Stored** uses the Compact settings from the remote benchmark, with 128-token previews and 256-token pages. The [starter defaults](#why-these-defaults) use the same preview and larger 2,048-token pages.
+![Compact retrieval compared with full results. At 300 rows, tokens fell 78.5%, cost fell 79.4% and time rose 2.22 seconds. At 13,650 rows, tokens fell 99.51%, cost fell 99.76% and time fell 0.80 seconds.](docs/images/lookup-metrics.svg)
 
 #### Total tokens per task
 
-The totals include all model calls, tool definitions, repeated history and generated output. For comparison, a [local check with the starter defaults](docs/benchmarks.md#how-much-tool-text-reaches-the-model) measured the tool text alone. At 300 rows, the original averaged 7,903 tokens and the preview plus one grep response averaged 172.
+The totals include all model calls, tool definitions, repeated history and generated output. For comparison, a [local check with the starter defaults](docs/benchmarks.md#how-much-tool-text-reaches-the-model) measured the tool text alone. At 320 rows, the original averaged 8,420 tokens and the preview plus one grep response averaged 171.
 
 | Rows | Full | Stored | Saved |
 | ---: | ---: | ---: | ---: |
@@ -417,7 +423,7 @@ The six-row control used a 512-token preview budget and 2,048-token pages. The l
 
 ### Source filtering and model behavior
 
-In a [scripted comparison](docs/benchmarks.md#choosing-a-retrieval-strategy) on 300 rows, filtering by ticket in the source tool used 475 estimated input tokens. Grep at current defaults used 2,073 and sending the full manifest used 8,623. These counts exclude model output and provider billing.
+In a [scripted comparison](docs/benchmarks.md#choosing-a-retrieval-strategy) on 300 rows, filtering by ticket in the source tool used 475 estimated input tokens. Grep with a 4,096-token threshold used 2,073 and sending the full manifest used 8,623. These counts exclude model output and provider billing.
 
 Results depend on reliable tool calling. In [separate tests with smaller models](docs/benchmarks.md#choosing-a-retrieval-strategy), Gemma returned the exact answer in 4 of 18 attempts, with 10 provider errors. A local Qwen3 model completed all 18 attempts and met the exact output requirement in none. The [MCP checks](docs/benchmarks.md#remote-model-and-mcp) used a prescribed tool sequence and included public queue time.
 

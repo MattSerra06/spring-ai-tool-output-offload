@@ -26,6 +26,12 @@ import org.springframework.util.Assert;
 public record ToolResultLimits(int maxResultTokens, int maxBatchTokens, int previewTokens, int pageTokens,
 		Duration timeToLive, int maxScanChars) {
 
+	/** Default maximum estimated tokens in one inline result. */
+	public static final int DEFAULT_MAX_RESULT_TOKENS = 8192;
+
+	/** Default combined budget for all results from one assistant message. */
+	public static final int DEFAULT_MAX_BATCH_TOKENS = 16384;
+
 	/** Default token budget for a preview including its reference. */
 	public static final int DEFAULT_PREVIEW_TOKENS = 128;
 
@@ -68,10 +74,11 @@ public record ToolResultLimits(int maxResultTokens, int maxBatchTokens, int prev
 
 	/**
 	 * Return the default limits for a one-hour lifetime.
-	 * @return limits of 4096 tokens per result, 8192 per batch, 128 per preview and 2048
+	 * @return limits of 8192 tokens per result, 16384 per batch, 128 per preview and 2048
 	 * per page, with {@link #DEFAULT_MAX_SCAN_CHARS} for searches
 	 */
 	public static ToolResultLimits defaults() {
-		return new ToolResultLimits(4096, 8192, DEFAULT_PREVIEW_TOKENS, 2048, Duration.ofHours(1));
+		return new ToolResultLimits(DEFAULT_MAX_RESULT_TOKENS, DEFAULT_MAX_BATCH_TOKENS, DEFAULT_PREVIEW_TOKENS, 2048,
+				Duration.ofHours(1));
 	}
 }

@@ -55,14 +55,15 @@ class ManualWiringTests {
 			.call()
 			.content();
 
-		assertThat(answer).contains("read_tool_result", "ref").doesNotContain(" report".repeat(4096));
+		assertThat(answer).contains("read_tool_result", "ref")
+			.doesNotContain(" report".repeat(ToolResultLimits.DEFAULT_MAX_RESULT_TOKENS));
 	}
 
 	public static class Reports {
 
 		@Tool(description = "Fetch the report")
 		public String report() {
-			return " report".repeat(5000);
+			return " report".repeat(ToolResultLimits.DEFAULT_MAX_RESULT_TOKENS + 1);
 		}
 
 	}

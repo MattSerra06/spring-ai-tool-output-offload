@@ -1,6 +1,6 @@
 # Performance measurements
 
-[Agent cost and latency](#agent-benchmark-with-and-without-storage) · [API cost breakdown](#why-stored-lookups-cost-about-the-same) · [Tool text](#how-much-tool-text-reaches-the-model) · [Preview size](#choosing-a-retrieval-strategy) · [PostgreSQL search](#postgresql-literal-search) · [Pool and compression](#postgresql-under-load)
+[Offload thresholds](#when-does-retrieval-save-tokens) · [Agent cost and latency](#agent-benchmark-with-and-without-storage) · [API cost breakdown](#why-stored-lookups-cost-about-the-same) · [Tool text](#how-much-tool-text-reaches-the-model) · [Preview size](#choosing-a-retrieval-strategy) · [PostgreSQL search](#postgresql-literal-search) · [Pool and compression](#postgresql-under-load)
 
 ## PostgreSQL literal search
 
@@ -39,7 +39,7 @@ A separate grep control with 20 matches of a 1,024-unit literal and a 512-token 
 
 ## Deterministic manifest checks
 
-We ran the five manifest scenarios below with the default 128-token preview and 2,048-token page. A scripted Spring AI model used each of three paths for three seeds on files and PostgreSQL 17.12. The paths were storage disabled, a literal read, and a grep. The six-row manifest stayed inline in every case. The receipt task required a second business tool using the tracking code from the manifest.
+We ran the five manifest scenarios below with a 4,096-token threshold, 128-token preview and 2,048-token page. A scripted Spring AI model used each of three paths for three seeds on files and PostgreSQL 17.12. The paths were storage disabled, a literal read, and a grep. The six-row manifest stayed inline in every case. The receipt task required a second business tool using the tracking code from the manifest.
 
 All 90 calls returned the expected code. Each called the manifest tool once. The 48 stored results took one retrieval each. These checks cover the data path. They do not measure a remote model’s tool choice, token usage, cost or latency.
 
@@ -48,10 +48,10 @@ All 90 calls returned the expected code. Each called the manifest tool once. The
 We ran **168 tasks** (467 model calls) through Spring AI `ChatClient.call()` with PostgreSQL 17 and four OpenAI models. The agent chose which tools to call and in what order. A tracking task asked for an eight-character code from a delivery manifest. The receipt task required using that code with a second business tool. The target row was between 50% and 62.5% of the way through each synthetic manifest. The four sizes averaged 506, 23,330, 330,628 and 1,059,273 serialized bytes.
 
 - **Off** disables the advisor and sends the full result.
-- **512-token preview** uses the previous defaults, with a 4,096-token threshold and 2,048-token pages.
+- **512-token preview** uses a 4,096-token threshold and 2,048-token pages.
 - **Compact** keeps the threshold and sets `preview-tokens=128` and `page-tokens=256`. We skipped Compact for the small manifest because it stays inline. The [storage checks](#offload-thresholds-and-page-size) explain why the additional tool definitions still cost tokens.
 
-The current defaults combine a 128-token preview with 2,048-token pages. The [scripted comparison](#choosing-a-retrieval-strategy) isolates the effect of preview size.
+Both remote configurations stored the 300-row manifest. The [current 8,192-token threshold](#when-does-retrieval-save-tokens) keeps it inline and combines a 128-token preview with 2,048-token pages for larger results. The [scripted comparison](#choosing-a-retrieval-strategy) isolates the effect of preview size.
 
 Each row covers 12 attempts, including incorrect answers. For each scenario, we used three different manifests and repeated the same three tasks across modes and models. Exact means the agent used the required business tools and returned only the expected code. Tokens and costs include **every model turn**, repeated history, tool definitions and generated output. Time covers the entire client call, including network and tool execution. Prices project the measured mean cost to 1,000 tasks with an equal mix of the four models. The change is relative to Off.
 
@@ -224,53 +224,92 @@ The 467 calls cost an estimated USD 35.4134. A separate Luna setup call (108 inp
 
 ## Offload thresholds and page size
 
-The [default limits](../README.md#why-these-defaults) separate the decision to save a tool response from the size of the next model message. The remote trials did not sweep the 4,096 and 8,192 thresholds. These local checks show what they do.
+### When does retrieval save tokens?
+
+An extra model call repeats the prompt, tool definitions and history. A single grep usually returns less text than a read starting at the same match. The longer the repeated context, the larger a result needs to be for either tool to save tokens.
+
+We compared storage with **keeping the result inline while the starter is enabled**. Each cell below gives the **first tested mean result size** at which retrieval used fewer total tokens per task. The values in parentheses mark the first tested size with at least **25% savings**. This second measure distinguishes a small gain from a substantial one. Both numbers refer to estimated tokens in the original tool result.
+
+| Task and extra prompt tokens | Grep | Read at match |
+| --- | ---: | ---: |
+| Tracking, short prompt | 1,063 (1,900) | ≤2,115 (4,094) |
+| Tracking, +4,096 | 5,057 (9,679) | 6,737 (12,622) |
+| Tracking, +8,192 | 9,050 (21,025) | 10,718 (21,025) |
+| Receipt, short prompt | 644 (1,163) | ≤2,115 (2,534) |
+
+These are sampled points. With 4,096 extra tokens, the crossover fell between 4,841 and 5,057 for grep and between 6,516 and 6,737 for read. We only tested read on results larger than a full 2,048-token page. It already saved tokens at the smallest eligible size for both short prompts. The receipt task benefited earlier because the inline manifest would have been sent again to complete the second business tool call.
+
+**What if the starter is disabled?** For a short tracking prompt, the first savings against that baseline came at 1,692 tokens for grep and 2,955 for read. With 4,096 extra tokens they came at 5,692 and 7,356. Disabling storage removes both retrieval schemas, saving 682 estimated input tokens over the two inline calls in this simulation.
+
+### Choosing a threshold
+
+We tested 4,096, 8,192 and 16,384 tokens per result on the same short tracking prompt. Each column shows **mean total tokens per task** over ten manifests. When a result exceeded the threshold the script used one grep, adding a third model call.
+
+| Rows | 4,096 | 8,192 | 16,384 |
+| ---: | ---: | ---: | ---: |
+| 160 | 2,186 | 5,532 | 5,532 |
+| 300 | 2,184 | 9,350 | 9,350 |
+| 320 | 2,185 | 2,188 | 9,891 |
+| 600 | 2,186 | 2,187 | 17,534 |
+| 800 | 2,188 | 2,187 | 2,188 |
+
+- **4,096** favors short, targeted lookups. At 300 rows it saved about 77% of the tokens relative to 8,192. The [remote Compact test](#agent-benchmark-with-and-without-storage) also showed the latency risk of another model call at that size.
+- **8,192** keeps medium responses inline and covers the observed crossover for both tools with 4,096 extra prompt tokens. At 320 rows with that context, one grep saved 20% and one read saved 10% relative to inline. With 8,192 extra prompt tokens the same operations **increased** usage by 1.9% and 8.7%.
+- **16,384** can avoid an extra round trip on long conversations. At 600 rows with a short prompt it used about eight times as many tokens as 8,192. Check your prompt length, tool mix and how often the model needs multiple pages before raising the limit.
+
+The default batch budget of 16,384 accommodates two full-size results. We tested the boundaries separately. The single-result experiment cannot identify the best batch limit or a latency crossover.
+
+<details>
+<summary>Local experiment and counting method</summary>
+
+We ran **11,310 scripted tasks** through Spring AI `ChatClient` with local files, a loopback HTTP endpoint and no remote inference. All tasks returned the expected code and executed the manifest tool once. The endpoint received 30,682 requests. We used 72 manifest sizes from 6 to 800 rows and ten synthetic manifests per size. Each ticket appeared between 50% and 62.5% of the way through the manifest. The extended prompts appended 4,096 or 8,192 repetitions of the single-token string `" context"` to isolate the effect of repeated input.
+
+For each size and task we disabled the advisor, kept both retrieval tools registered with a 65,536-token inline limit, or forced storage and queried the ticket. We used a 128-token preview and a 2,048-token threshold and page for the forced queries. For results of at most 2,048 tokens we forced grep with a 128-token threshold and page. The matching line still fit. We separately exercised the three candidate thresholds on 13 sizes with a short tracking prompt. Each candidate had a batch budget twice its result budget.
+
+We counted CL100K_BASE tokens in the serialized tool text to decide when to store it. For task totals we summed estimates for the compact JSON of `messages` and `tools` on every request and each scripted assistant message, including tool call arguments and the final answer. These estimates include repeated history. Random reference IDs slightly affect counts. Provider formatting, reasoning tokens, cache prices, network time and inference are outside this experiment. Use the [remote trials](#agent-benchmark-with-and-without-storage) for provider usage and timings at their tested settings.
+
+</details>
 
 ### What gets stored?
 
-We replayed the same three seeds per manifest size as the remote tracking task. We serialized the tool output as a JSON string and passed it through `ToolResultProcessor` with Spring AI’s `JTokkitTokenCountEstimator` (CL100K_BASE) and an in-memory store counting writes. Each batch contained a single text result. We ran each seed with page budgets of 256 and 2,048. Both produced the same storage decisions.
+With the [current defaults](../README.md#why-these-defaults), none of the ten 310-row results exceeded the individual budget. Four of ten crossed it at 311 rows, seven at 312 and all ten at 320. The processor counts tokens, so row length and JSON escaping matter.
 
-| Rows | Serialized bytes | Estimated tool tokens | Writes per result |
-| ---: | ---: | ---: | ---: |
-| 6 | 505–509 | 166–167 | 0 |
-| 300 | 23,327–23,333 | 7,893–7,912 | 1 |
-
-The six-row text was unchanged. In the remote trials both modes used two model calls and averaged 23 output tokens. Enabling the starter added an average of 560 input tokens from the read and grep definitions, taking total usage from 429 to 989 tokens. Neither retrieval tool ran. These provider totals cover the whole task. The storage decision uses only the estimated tool text above.
-
-We also ran the processor with repeated single-token strings immediately below, at and above both thresholds. Each case ran three times. All results in the batch checks were individually within the 4,096-token limit.
+We also checked exact boundaries with repeated single-token strings and a counting store. Each case ran three times. The batch examples use results that each fit individually.
 
 | Input in estimated tokens | Total | Writes |
 | --- | ---: | ---: |
-| 4,095 or 4,096 | ≤4,096 | 0 |
-| 4,097 | 4,097 | 1 |
-| 3,000 + 3,000 + 2,191 | 8,191 | 0 |
-| 3,000 + 3,000 + 2,192 | 8,192 | 0 |
-| 3,000 + 3,000 + 2,193 | 8,193 | 1 |
-| 3,000 + 3,000 + 3,000 | 9,000 | 1 |
+| 8,191 or 8,192 | ≤8,192 | 0 |
+| 8,193 | 8,193 | 1 |
+| 6,000 + 6,000 + 4,383 | 16,383 | 0 |
+| 6,000 + 6,000 + 4,384 | 16,384 | 0 |
+| 6,000 + 6,000 + 4,385 | 16,385 | 1 |
+| 6,000 + 6,000 + 6,000 | 18,000 | 1 |
 
 ### How much tool text reaches the model?
 
-We separately ran the current `ToolResultProcessor` with `ToolResultLimits.defaults()` and an in-memory store. Each run used a serialized manifest from the tracking tasks. We checked that the complete original was saved exactly once, then called `grep_tool_result` with the requested ticket and verified the tracking code in the response.
+We separately ran `ToolResultProcessor` with `ToolResultLimits.defaults()` and an in-memory store. We verified that inline results reached the model unchanged. For stored results, we checked the original text was saved exactly once and that `grep_tool_result` returned the requested code.
 
-Each row averages three different manifests. The values are CL100K_BASE estimates for the original text, the serialized preview and one grep response. We counted the complete original separately because the processor can stop counting after the first over-budget window. Totals use unrounded means. Random UUIDs can change the preview count slightly.
+Each row averages three manifests. The values are CL100K_BASE estimates for the original text, the first response (inline text or preview) and one grep response where needed. Totals use unrounded means. Random UUIDs can change the preview count slightly.
 
-| Rows | Original | Preview | Grep | Preview + grep |
+| Rows | Original | First response | Grep | Total sent |
 | ---: | ---: | ---: | ---: | ---: |
-| 300 | 7,903 | 125 | 47 | 172 |
-| 4,260 | 111,931 | 128 | 45 | 172 |
+| 6 | 166 | 166 | — | 166 |
+| 300 | 7,903 | 7,903 | — | 7,903 |
+| 320 | 8,420 | 127 | 44 | 171 |
+| 4,260 | 111,931 | 124 | 45 | 169 |
 | 13,650 | 358,600 | 127 | 53 | 180 |
 
-The six-row control remained unchanged in all three trials. The 300-row input illustrates the difference between tool text and task usage. The preview plus grep contained about 172 tokens. The remote Compact agent averaged 1,735 tokens for the complete task, including prompts, tool definitions, repeated messages and model output. Those remote runs also allowed the model to choose read instead of grep. The two measurements answer different questions.
+This counts each tool response once. The task totals above also include prompts, tool definitions, repeated messages and assistant output.
 
 ### How much fits in a page?
 
-We read from offset zero through the first 50 rows of each saved 300-row manifest, including the header. Each call followed the previous `nextOffset`. We stopped once the start of row 51 was reached or passed. We verified each page against the original text and checked its serialized token count.
+We read from offset zero through the first 50 rows of each saved 320-row manifest, including the header. Each call followed the previous `nextOffset`. We stopped once the start of row 51 was reached or passed. We verified each page against the original text and checked its serialized token count.
 
 | Manifest | Target tokens | 256-token pages | 2,048-token pages |
 | --- | ---: | ---: | ---: |
-| 1 | 1,322 | 7 reads | 1 read |
-| 2 | 1,329 | 7 reads | 1 read |
-| 3 | 1,324 | 7 reads | 1 read |
+| 1 | 1,310 | 7 reads | 1 read |
+| 2 | 1,320 | 7 reads | 1 read |
+| 3 | 1,310 | 7 reads | 1 read |
 
 The page budget includes escaped content, the offset and continuation metadata. The number of reads measures tool calls only. No provider requests were made in this check. For a single tracking code, one grep excerpt already contained the answer.
 
@@ -278,7 +317,7 @@ The page budget includes escaped content, the offset and continuation metadata. 
 
 If the source supports filtering by ticket, use it to avoid sending or storing the whole document. Otherwise, try a short preview and a literal query. Use `read_tool_result` with a query for a passage around the first match. Use `grep_tool_result` for several short matches.
 
-**Preview size alone.** We replayed 80 Spring AI tasks with PostgreSQL 17 and a scripted model. Each cell averages the same ten 300-row manifests. Only the preview size changed. Pages stayed at 2,048 tokens. All 80 tasks returned the expected code.
+**Preview size alone.** We replayed 80 Spring AI tasks with PostgreSQL 17 and a scripted model. Each cell averages the same ten 300-row manifests with a 4,096-token threshold. Only the preview size changed. Pages stayed at 2,048 tokens. All 80 tasks returned the expected code.
 
 | Retrieval tool | Task | Previous preview (512) | Current preview (128) | Change |
 | --- | --- | ---: | ---: | ---: |
@@ -292,13 +331,13 @@ Both scripted comparisons estimate cumulative input tokens with CL100K_BASE on t
 <details>
 <summary>Page size and filtering at the source</summary>
 
-This separate control used 180 scripted tasks. Each cell averages ten successful tasks.
+This separate control used 180 scripted tasks with a 4,096-token threshold when storage was enabled. Each cell averages ten successful tasks.
 
 | Strategy | Tracking, 6 rows | Tracking, 300 rows | Receipt, 300 rows |
 | --- | ---: | ---: | ---: |
 | Full result, store disabled | 603 | 8,623 | 17,126 |
 | 512-token preview, grep snippet | 1,285 | 2,787 | 4,049 |
-| Current defaults, grep snippet | 1,285 | 2,073 | 2,976 |
+| 128-token preview, grep snippet | 1,285 | 2,073 | 2,976 |
 | 512-token preview, read at first match | — | 4,589 | 7,652 |
 | Same with `page-tokens=256` | — | 2,976 | 4,427 |
 | Same with both smaller limits | — | 2,260 | 3,357 |

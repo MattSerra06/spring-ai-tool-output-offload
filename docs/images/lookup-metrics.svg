@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="640" height="380" viewBox="0 0 640 380" role="img" aria-labelledby="title description">
   <title id="title">Tracking lookup with compact retrieval</title>
-  <desc id="description">Change from sending the complete manifest. At 300 rows, the bill fell 79.4 percent but the task took 2.22 seconds longer. At 13,650 rows the bill fell 99.76 percent and the task finished 0.80 seconds sooner.</desc>
+  <desc id="description">Retrieval above 4,096 tokens compared with sending the complete manifest. At 300 rows, the bill fell 79.4 percent but the task took 2.22 seconds longer. At 13,650 rows the bill fell 99.76 percent and the task finished 0.80 seconds sooner.</desc>
   <rect x="1" y="1" width="638" height="378" rx="18" fill="#fff" stroke="#d4e1d8" stroke-width="2"/>
   <g font-family="Arial, Helvetica, sans-serif" fill="#19392e">
     <text x="25" y="39" font-size="26" font-weight="bold">Tracking code lookup</text>
-    <text x="25" y="69" font-size="20" fill="#476253">Change from sending the full manifest</text>
+    <text x="25" y="69" font-size="20" fill="#476253">4,096-token threshold vs. full manifest</text>
     <path d="M1 88H639V149H1Z" fill="#eff8ea"/>
     <path d="M24 221H616M24 295H616" stroke="#d4e1d8" stroke-width="1.5"/>
     <g text-anchor="middle" font-weight="bold" font-size="22">

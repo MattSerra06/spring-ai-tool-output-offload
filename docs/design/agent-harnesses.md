@@ -35,7 +35,7 @@ OpenCode also [tests exit codes][19] and [preserves output references][20] acros
 
 Hermes [checks both individual and combined output sizes][28]. At [the end of a tool batch][29] it can [replace the largest outputs first][30]. Its [recovery message][31] warns that the action may have already happened. It can [extract multiline text][32] and [preserve the end of command output][33]. Program execution has its own [output limits][34] and [cleanup policy][35].
 
-This inspired the starter's [two token budgets](../../README.md#why-these-defaults). Three results of 3,000 tokens each fit individually but together exceed the default batch ceiling. Replacing just one can make room for the rest.
+This inspired the starter's [two token budgets](../../README.md#why-these-defaults). Three results of 6,000 tokens each fit individually but together exceed the default batch ceiling. Replacing just one can make room for the rest.
 
 Hermes [reads by line][36], handles [oversized lines][37] and [paginates search by match count][38]. [Skipping earlier matches][39] can repeat work. The starter instead returns the first unexamined text position or the first omitted match.
 
