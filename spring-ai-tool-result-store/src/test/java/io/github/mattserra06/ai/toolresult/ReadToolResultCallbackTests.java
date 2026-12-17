@@ -23,6 +23,8 @@ import org.springframework.ai.tokenizer.JTokkitTokenCountEstimator;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class ReadToolResultCallbackTests {
@@ -119,6 +121,27 @@ class ReadToolResultCallbackTests {
 		assertThat(new GrepToolResultCallback(reader).call(args)).contains("\"offset\":3");
 		assertThat(reader.call(input(3, pointer))).isEqualTo(TEXT.renderPage("hello", 3, 128).json());
 		assertThat(reader.call(input(0, pointer))).contains("Unknown or expired reference");
+	}
+
+	@Test
+	void alternatingSelectionsSeekUntilTheOldestPointerIsEvicted() {
+		var store = mock(ToolResultStore.class);
+		var reader = new ReadToolResultCallback("scope", store, TEXT, 128);
+		var key = reader.key(this.reference);
+		String doc = """
+				["a","b","c","d","e","f","g","h","i"]
+				""";
+		when(store.openStream(key, 0)).thenAnswer(call -> stream(doc));
+		when(store.openStream(key, 5)).thenReturn(stream(doc.substring(5)));
+
+		for (int i = 0; i < 9; i++) {
+			assertThat(reader.call(input(0, "/" + i)))
+				.isEqualTo(TEXT.renderPage("abcdefghi".substring(i, i + 1), 0, 128).json());
+		}
+		assertThat(reader.call(input(0, "/1"))).isEqualTo(TEXT.renderPage("b", 0, 128).json());
+		assertThat(reader.call(input(0, "/0"))).isEqualTo(TEXT.renderPage("a", 0, 128).json());
+		verify(store, times(10)).openStream(key, 0);
+		verify(store).openStream(key, 5);
 	}
 
 	@Test

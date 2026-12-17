@@ -76,8 +76,6 @@ final class ReadToolResultCallback implements ToolCallback {
 	// Keep just the last measurement without extending the lifetime of the page.
 	private volatile PageMeasurement lastPage;
 
-	private volatile @Nullable SelectionPosition lastSelection;
-
 	ReadToolResultCallback(String scope, ToolResultStore store, ToolResultText text, int pageTokens) {
 		this(scope, store, text, pageTokens, ToolResultLimits.DEFAULT_MAX_SCAN_CHARS);
 	}
@@ -227,9 +225,7 @@ final class ReadToolResultCallback implements ToolCallback {
 
 	// A JSON selection has its own offsets. Never apply or populate raw byte hints.
 	private String readSelection(ToolResultKey key, Retrieval request) throws IOException {
-		SelectionPosition hint = this.lastSelection;
-		long start = hint != null && hint.key().equals(key) && hint.pointer().equals(request.pointer())
-				? hint.byteOffset() : 0;
+		long start = this.checkpoints.selection(key, request.pointer());
 		try (InputStream stream = this.store.openStream(key, start).orElse(null)) {
 			if (stream == null) {
 				return ToolResultText.error("Unknown or expired reference");
@@ -269,13 +265,10 @@ final class ReadToolResultCallback implements ToolCallback {
 			// Strings and containers are self-delimiting. Numbers in particular
 			// can require whitespace when reparsed at the root of a stream.
 			if (start > 0 && (selected.isString() || selected.isContainer())) {
-				this.lastSelection = new SelectionPosition(key, pointer, start);
+				this.checkpoints.rememberSelection(key, pointer, start);
 			}
 			return selected;
 		}
-	}
-
-	private record SelectionPosition(ToolResultKey key, String pointer, long byteOffset) {
 	}
 
 	private String scan(ToolResultKey key, ToolResultScanner scanner, Retrieval request, boolean raw)

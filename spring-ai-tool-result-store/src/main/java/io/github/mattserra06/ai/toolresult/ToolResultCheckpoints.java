@@ -15,9 +15,32 @@ final class ToolResultCheckpoints {
 
 	static final int CAPACITY = 256;
 
-	private final History<Checkpoint> positions = new History<>();
+	// A pointer can contain up to 4096 UTF-16 units. Bound retained paths per request.
+	private static final int MAX_SELECTIONS = 8;
 
-	private final History<Length> lengths = new History<>();
+	private final History<Checkpoint> positions = new History<>(CAPACITY);
+
+	private final History<Length> lengths = new History<>(CAPACITY);
+
+	private final History<Selection> selections = new History<>(MAX_SELECTIONS);
+
+	void rememberSelection(ToolResultKey key, String pointer, long byteOffset) {
+		this.selections.add(new Selection(key, pointer, byteOffset));
+	}
+
+	long selection(ToolResultKey key, String pointer) {
+		int cursor = this.selections.cursor.get();
+		for (int i = 1; i <= MAX_SELECTIONS; i++) {
+			var hint = this.selections.get(cursor - i);
+			if (hint == null) {
+				break;
+			}
+			if (hint.key().equals(key) && hint.pointer().equals(pointer)) {
+				return hint.byteOffset();
+			}
+		}
+		return 0;
+	}
 
 	void rememberLength(ToolResultKey key, int length) {
 		this.lengths.add(new Length(key, length));
@@ -76,6 +99,9 @@ final class ToolResultCheckpoints {
 	record Checkpoint(ToolResultKey key, int offset, long byteOffset) {
 	}
 
+	private record Selection(ToolResultKey key, String pointer, long byteOffset) {
+	}
+
 	private static final class Length {
 
 		private final ToolResultKey key;
@@ -99,18 +125,24 @@ final class ToolResultCheckpoints {
 
 		private final AtomicInteger cursor = new AtomicInteger();
 
+		private final int capacity;
+
+		History(int capacity) {
+			this.capacity = capacity;
+		}
+
 		void add(T value) {
 			var buffer = this.entries.get();
 			if (buffer == null) {
-				this.entries.compareAndSet(null, new AtomicReferenceArray<>(CAPACITY));
+				this.entries.compareAndSet(null, new AtomicReferenceArray<>(this.capacity));
 				buffer = this.entries.get();
 			}
-			buffer.set(Math.floorMod(this.cursor.getAndIncrement(), CAPACITY), value);
+			buffer.set(Math.floorMod(this.cursor.getAndIncrement(), this.capacity), value);
 		}
 
 		@Nullable T get(int index) {
 			var buffer = this.entries.get();
-			return buffer == null ? null : buffer.get(Math.floorMod(index, CAPACITY));
+			return buffer == null ? null : buffer.get(Math.floorMod(index, this.capacity));
 		}
 
 	}
