@@ -5,7 +5,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -44,8 +44,8 @@ class PostgreSqlRetrievalTests {
 	private static final JsonMapper JSON = new JsonMapper();
 
 	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void searchesTheSavedResultAndReadsAtTheMatchWithoutStreaming(boolean includeContext) {
+	@CsvSource({ "false, false", "true, false", "true, true" })
+	void searchesTheSavedResultAndReadsAtTheMatchWithoutStreaming(boolean includeContext, boolean group) {
 		var source = new DriverManagerDataSource(System.getenv("TOOL_RESULTS_TEST_POSTGRES_URL"),
 				System.getenv("TOOL_RESULTS_TEST_POSTGRES_USER"), System.getenv("TOOL_RESULTS_TEST_POSTGRES_PASSWORD"));
 		new TransactionTemplate(new JdbcTransactionManager(source)).executeWithoutResult(status -> {
@@ -59,7 +59,7 @@ class PostgreSqlRetrievalTests {
 			var store = spy(new JdbcToolResultStore(source));
 			var processor = new ToolResultProcessor(store, new JTokkitTokenCountEstimator(),
 					ToolResultLimits.defaults());
-			var client = ChatClient.builder(new LookupModel(includeContext))
+			var client = ChatClient.builder(new LookupModel(includeContext, group))
 				.defaultAdvisors(ToolResultAdvisor.builder(processor).build())
 				.build();
 			var orders = new Orders();
@@ -84,7 +84,7 @@ class PostgreSqlRetrievalTests {
 		@Tool(description = "List all orders")
 		public String orders() {
 			this.calls.incrementAndGet();
-			return "paid\n".repeat(30000) + "failed order 42";
+			return "paid\n".repeat(30000) + "failed order 42\nfailed order 43";
 		}
 
 	}
@@ -94,9 +94,12 @@ class PostgreSqlRetrievalTests {
 
 		private final boolean includeContext;
 
+		private final boolean group;
+
 		private String reference;
 
-		LookupModel(boolean includeContext) {
+		LookupModel(boolean includeContext, boolean group) {
+			this.group = group;
 			this.includeContext = includeContext;
 		}
 
@@ -115,11 +118,17 @@ class PostgreSqlRetrievalTests {
 			return switch (row.name()) {
 				case "orders" -> {
 					this.reference = data.get("ref").asString();
-					yield invoke("grep_tool_result",
-							Map.of("ref", this.reference, "query", "failed", "before", this.includeContext ? 1 : 0));
+					yield invoke("grep_tool_result", Map.of("ref", this.reference, "query", "failed", "before",
+							this.includeContext ? 1 : 0, "group", this.group));
 				}
 				case "grep_tool_result" -> {
-					int offset = data.at("/matches/0/offset").asInt();
+					int offset = data.at(this.group ? "/matches/0/offsets/0" : "/matches/0/offset").asInt();
+					if (this.group) {
+						assertThat(data.get("matches").size()).isOne();
+						assertThat(data.at("/matches/0/offsets/1").asInt())
+							.isEqualTo(offset + "failed order 42\\n".length());
+						assertThat(data.at("/matches/0/content").asString()).contains("failed order 43");
+					}
 					assertThat(offset).isGreaterThan(65536);
 					if (this.includeContext) {
 						assertThat(data.at("/matches/0/content").asString()).startsWith("paid\\nfailed order 42");

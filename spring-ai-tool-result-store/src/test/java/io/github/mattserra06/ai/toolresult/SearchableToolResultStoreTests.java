@@ -98,8 +98,7 @@ class SearchableToolResultStoreTests {
 	void anAsciiPrefixStillNeedsStoreVerification() {
 		String ref = store("x ".repeat(512) + "é😀needle");
 		this.store.fallback = true;
-		String request = ToolResultText.JSON
-			.writeValueAsString(Map.of("ref", ref, "offset", 1027, "query", "needle"));
+		String request = ToolResultText.JSON.writeValueAsString(Map.of("ref", ref, "offset", 1027, "query", "needle"));
 		assertThat(this.reader.call(request)).contains("\"offset\":1027");
 		assertThat(this.store.searches).isOne();
 	}

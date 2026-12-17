@@ -11,18 +11,18 @@ final class GrepToolResultCallback implements ToolCallback {
 
 	private static final ToolDefinition DEFINITION = ToolDefinition.builder()
 		.name(NAME)
-		.description("Find literal matches. offset marks the hit, contentOffset the start of the excerpt. "
-				+ "Set before/after for adjacent lines. "
-				+ "Resume at nextOffset even on empty pages. Keep other arguments.")
+		.description("Find case-sensitive literals. before/after add lines. "
+				+ "offset marks a hit, contentOffset starts the excerpt. "
+				+ "Reuse filters at nextOffset even on empty pages.")
 		.inputSchema("""
 				{"type":"object","properties":{
 				  "ref":{"type":"string","description":"Saved result reference"},
-				  "query":{"type":"string","minLength":1,"maxLength":1024,"description":"Case-sensitive literal"},
+				  "query":{"type":"string","minLength":1,"maxLength":1024},
 				  "offset":{"type":"integer","minimum":0,"description":"UTF-16 position"},
 				  "before":{"type":"integer","minimum":0,"maximum":5},
 				  "after":{"type":"integer","minimum":0,"maximum":5},
 				  "group":{"type":"boolean","description":"Merge overlapping line context and list hit offsets"},
-				  "pointer":{"type":"string","maxLength":4096,"description":"JSON Pointer. Omit for text."}
+				  "pointer":{"type":"string","maxLength":4096,"description":"JSON Pointer"}
 				},"required":["ref","query"],"additionalProperties":false}
 				""")
 		.build();

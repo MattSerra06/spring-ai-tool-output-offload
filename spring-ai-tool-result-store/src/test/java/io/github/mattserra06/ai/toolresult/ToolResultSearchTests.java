@@ -254,6 +254,15 @@ class ToolResultSearchTests {
 	}
 
 	@Test
+	void exposesOptionalGroupingOnlyOnGrep() {
+		var grepSchema = ToolResultText.JSON.readTree(this.grep.getToolDefinition().inputSchema());
+		var readSchema = ToolResultText.JSON.readTree(this.reader.getToolDefinition().inputSchema());
+		assertThat(grepSchema.at("/properties/group/type").asString()).isEqualTo("boolean");
+		assertThat(grepSchema.get("required")).isEqualTo(ToolResultText.JSON.valueToTree(List.of("ref", "query")));
+		assertThat(readSchema.get("properties").has("group")).isFalse();
+	}
+
+	@Test
 	void groupsOnlyOverlappingLineContextWhenRequested() {
 		String lines = "é🚀\r\nneedle a\r\nshared\r\nneedle b\r\nend";
 		this.store.source = lines + "\r\nother\r\nneedle c";
