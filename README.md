@@ -6,23 +6,11 @@ Keep large tool results out of the model’s context. This Spring AI starter sav
 
 ## Tokens, cost and completion time
 
-We asked Luna, Terra, Sol and Astra to find **one tracking code in a 1 MiB delivery manifest**. With compact retrieval, the agent used **99.51% fewer tokens**, cost **99.76% less** in estimated API charges and finished **0.80 s sooner** on average. Both configurations returned the exact code in all 12 trials.
+**The six-row result stayed inline.** Enabling the starter still added two tool definitions to each model call. On the three mid-sized tasks, storage lowered the API bill but added a model call. Only the 1 MiB lookup was both cheaper and faster on average.
 
-| Per lookup | Full result | Compact |
-| --- | ---: | ---: |
-| Total tokens | 354,085 | **1,737** |
-| API cost, USD | 2.4562 | **0.0058** |
-| Mean time | 5.03 s | **4.23 s** |
-| Model calls | 2 | 3 |
+The starter decides by **estimated tokens**. A result stays inline up to 4,096 tokens if the batch also fits within 8,192. [Why these defaults?](#why-these-defaults)
 
-At the measured rates, that saves an estimated **$2,450.40 per 1,000 lookups**. The full manifest triggered long-context pricing. Compact retrieval was faster in 8 of 12 pairs. At 300 rows it still cut cost by 79.4%, but the extra model call added 2.22 s on average.
-
-Compact used a **128-token preview and 256-token pages**. The starter defaults to 128 and 2,048. The [full benchmark](docs/benchmarks.md#agent-benchmark-with-and-without-storage) covers 168 tasks and 467 model calls on revision `b191a07`.
-
-<details>
-<summary>Compare all five tasks and see how we counted tokens</summary>
-
-Each row shows the change from sending the full manifest. The model looked up a tracking code in each task. The row marked ¹ adds a second tool call to request a signed receipt with that code. A negative time means the agent finished sooner.
+We compared the same tasks with the starter enabled and disabled on Luna, Terra, Sol and Astra. Each row shows the change relative to sending the full result with the starter disabled. We averaged 12 attempts per configuration. **Positive time means slower.**
 
 | Rows | Tokens | Cost | Time (s) |
 | ---: | ---: | ---: | ---: |
@@ -32,17 +20,39 @@ Each row shows the change from sending the full manifest. The model looked up a 
 | 4,260 | −98.3% | −98.4% | +0.83 |
 | 13,650 | −99.51% | −99.76% | −0.80 |
 
-Each configuration ran three times per model with PostgreSQL 17. We averaged all attempts, including one incorrect answer with the full 4,260-row manifest. The six-row result stayed inline with the earlier 512-token preview setting. The two retrieval tool definitions still added 560 tokens. All other rows compare full results with Compact.
+The agent looked up a tracking code. The task marked ¹ also required a signed receipt from another tool. The four larger comparisons use **Compact** (128-token previews, 256-token pages). The six-row test never needed a preview. The starter defaults to 128-token previews and 2,048-token pages.
 
-We counted every turn, including tool definitions and repeated history. Cost uses separate rates for ordinary input, cache reads, cache writes and output, with long-context rates applied per call. Time covers the entire `ChatClient.call()`, including the network and tool execution. Changes use unrounded means.
+- **6 rows · 506 bytes.** No save, read or grep. The two tool definitions added 560 input tokens across two model calls. Mean time rose from 2.33 to 3.62 s and estimated cost more than doubled. This timing includes remote inference and network variability.
+- **300 rows · 23 KB.** The manifest exceeded the individual limit and was saved once. Tracking took 2.30 → 4.52 s and was faster in only 1 of 12 pairs. The receipt took 3.41 → 5.78 s and was slower in all 12.
+- **4,260 rows · 331 KB.** Mean time rose from 3.65 to 4.49 s. Compact returned 12/12 exact answers. The full result scored 11/12 because Sol skipped the source tool once. Excluding that pair, time still rose from 3.85 to 4.33 s.
+- **13,650 rows · 1 MiB.** Total tokens fell from 354,085 to 1,737 and estimated cost from $2.4562 to $0.0058 per task. The full result triggered long-context pricing. Mean time fell from 5.03 to 4.23 s across models. Compact was [faster in 8 of 12 pairs](docs/benchmarks.md#how-often-was-storage-faster). Astra took 7.67 → 5.21 s while Sol took 2.62 → 5.52 s.
 
-[Per-model results and pricing](docs/benchmarks.md#agent-benchmark-with-and-without-storage) · [90 local checks at current defaults](docs/benchmarks.md#deterministic-manifest-checks)
+**When to use it.** Filter at the source when the tool supports it. For consistently small results, disable the starter with `spring.ai.tool-result-store.enabled=false`. Storage is useful when the tool must return a large document and the answer fits in a short excerpt. We did not measure whole-document summaries or tasks that need many pages.
+
+<details>
+<summary>Estimated cost per 1,000 tasks and test settings</summary>
+
+| Rows | Starter off | Starter on |
+| ---: | ---: | ---: |
+| 6 | $1.44 | $3.00 |
+| 300 | $28.13 | $5.80 |
+| 300¹ | $29.75 | $8.10 |
+| 4,260 | $361.19 | $5.81 |
+| 13,650 | $2,456.19 | $5.79 |
+
+These are projected API charges per 1,000 tasks with an equal mix of the four models. The estimates include ordinary input, cache reads and writes, output and long-context pricing across every turn. They exclude application and database costs.
+
+The [full benchmark](docs/benchmarks.md#agent-benchmark-with-and-without-storage) covers 168 tasks and 467 model calls with PostgreSQL 17. Each model ran three trials per scenario and setting. Time covers the entire `ChatClient.call()`, including the network and tool execution. Changes use unrounded means and include incorrect answers.
+
+The 512-token preview and 2,048-token page settings were used for the six-row test and also cut cost on both 300-row tasks, by 51.3% for tracking and 49.9% for receipts. Mean times rose to 4.29 and 9.39 s. One 43.06 s receipt task raised the latter mean well above the 6.57 s median.
+
+[All models and settings](docs/benchmarks.md#agent-benchmark-with-and-without-storage) · [90 local checks at current defaults](docs/benchmarks.md#deterministic-manifest-checks)
 
 </details>
 
 ## What the model sees
 
-The model calls the manifest tool once. The preview shows the first and last tickets. The requested ticket, `T57983`, is in the middle, so the model searches the saved result.
+In the 1 MiB example, the model calls the manifest tool once. The preview shows the first and last tickets. The requested ticket, `T57983`, is in the middle, so the model searches the saved result.
 
 ![Without storage the model receives 13,650 rows. With storage it receives a preview, searches for T57983 and gets tracking code AB29D575.](docs/images/model-context.svg)
 
@@ -275,10 +285,31 @@ spring:
       # directory: /var/lib/my-app/tool-results
 ```
 
-- **Individual and batch limits.** A batch contains every tool response to one assistant message. The processor reserves space for references before writing oversized results. If the batch is still too large, it reduces repeatable read and grep pages before selecting other results for storage, largest first. An impossible batch fails before any result is saved. When only the individual ceiling is overridden, the default page size shrinks to fit it and the batch ceiling grows if necessary. Explicit page and preview limits must be between 128 and the individual ceiling. The batch ceiling must accommodate one result.
-- **Preview and page size.** The 128-token preview budget includes the reference, retrieval tool names and JSON metadata. The starter can return just a reference when space is tight. Set `spring.ai.tool-result-store.preview-tokens=512` for the previous behavior. The separate `page-tokens` budget defaults to 2,048. Try 256 for short lookups and measure how often the model requests a second page.
+### Why these defaults?
+
+The two offload thresholds decide **when to save**. The preview and page budgets decide **how much the model receives**. The thresholds are starting points for mixed workloads. The tests verify their behavior without establishing a universal cost optimum.
+
+| Setting | Default |
+| --- | ---: |
+| `max-result-tokens` | 4,096 |
+| `max-batch-tokens` | 8,192 |
+| `preview-tokens` | 128 |
+| `page-tokens` | 2,048 |
+
+**One result.** A 4,096-token ceiling keeps short answers available immediately and limits the space one tool can occupy. In a [local replay of the benchmark manifests](docs/benchmarks.md#offload-thresholds-and-page-size), the six-row results measured 166–167 tokens and triggered zero writes. The 300-row results measured 7,893–7,912 tokens and triggered one write each. A single long line can also exceed the ceiling.
+
+**One batch.** The 8,192-token budget lets two full-size results through. It also catches parallel calls that would individually fit. Three 3,000-token results total 9,000. Replacing just one with a preview of up to 128 leaves at most 6,128. A batch that fits exactly stays inline if each result fits.
+
+**Preview.** Most lookups need only a reference and enough context to choose the next action. In [80 scripted tasks](docs/benchmarks.md#choosing-a-retrieval-strategy), reducing the preview from 512 to 128 while keeping pages at 2,048 cut estimated cumulative input by 14–26%. All 80 returned the expected code. The budget includes the reference, tool names and JSON metadata. A tight batch may leave room only for a reference and the read tool name.
+
+**Read and grep pages.** A 2,048-token page leaves room for a passage and still fits within half the individual ceiling. In the local replay, fetching the first 50 delivery rows required **one read at 2,048 versus seven at 256** on each of three manifests. For short lookups, try `page-tokens: 256` or use grep. Count follow-up calls before choosing a smaller page.
+
+### Tuning and storage
+
+- **Batch handling.** A batch contains every tool response to one assistant message. The processor reserves references for oversized results, reduces repeatable read and grep pages if needed, then selects other results for storage, largest first. An impossible batch fails before any result is saved.
+- **Overrides.** If only the individual ceiling changes, the default page size shrinks to fit it and the batch ceiling grows if necessary. Explicit page and preview limits must be between 128 and the individual ceiling. The batch ceiling must accommodate one result.
 - **Counting.** Spring AI's `JTokkitTokenCountEstimator` uses CL100K_BASE by default. Supply a `TokenCountEstimator` bean to match your provider. The built-in estimator counts long inputs in Unicode-safe windows of 32,768 UTF-16 units. It stops once the running count exceeds the individual limit. Custom estimators still receive the complete result. This bounds tokenizer memory and can change the estimate slightly at window boundaries. See [measurements and reproduction steps](docs/token-counting.md).
-- **Search.** `max-scan-chars` must be positive. It bounds candidate start positions in UTF-16 units per literal search, including read queries. It excludes initial positioning, JSON selection, buffered lookahead and the returned page. `page-tokens` applies to both tools, including JSON escaping.
+- **Search.** `max-scan-chars` bounds the work of a single search, including misses. The default allows 1,048,576 candidate start positions in UTF-16 units per literal search, including read queries. Use `nextOffset` to resume. The limit must be positive and excludes initial positioning, JSON selection, buffered lookahead and the returned page. `page-tokens` applies to both tools, including JSON escaping.
 - **Opt out.** Set `enabled` to `false` to disable this auto-configuration. Use `type: file` to require local storage even with a data source.
 - **Store selection.** `auto` picks JDBC when the JDBC module and a single or primary data source are present, otherwise local files. Explicit `jdbc` fails fast when the required infrastructure is missing. A custom `ToolResultStore` bean takes precedence.
 - **Lifetime.** Expired results are immediately unreadable. A background task removes them after singleton initialization and then waits `cleanup-interval` between sweeps. Reads do not extend their lifetime.
@@ -357,27 +388,28 @@ Use provider usage counters for billing. These text estimates exclude later read
 
 ## Performance measurements
 
-The [agent comparison](#tokens-cost-and-completion-time) measures complete tasks with remote models. The tests below isolate storage and retrieval with a scripted model.
+The [agent comparison](#tokens-cost-and-completion-time) measures complete tasks with remote models. The following checks cover source filtering, tool selection and database load.
 
-### PostgreSQL replay
+### Source filtering and model behavior
 
-We replayed 5,760 calls on PostgreSQL 17.12. Each call saved a 321,150-byte log, searched for a late match and read its context. The revised code used three pool checkouts per call, down from four at `9caf5d0`.
+In a [scripted comparison](docs/benchmarks.md#choosing-a-retrieval-strategy) on 300 rows, filtering by ticket in the source tool used 475 estimated input tokens. Grep at current defaults used 2,073 and sending the full manifest used 8,623. These counts exclude model output and provider billing.
 
-| 8 clients | Before | After |
+Results depend on reliable tool calling. In [separate tests with smaller models](docs/benchmarks.md#choosing-a-retrieval-strategy), Gemma returned the exact answer in 4 of 18 attempts, with 10 provider errors. A local Qwen3 model completed all 18 attempts and met the exact output requirement in none. The [MCP checks](docs/benchmarks.md#remote-model-and-mcp) used a prescribed tool sequence and included public queue time.
+
+### PostgreSQL under load
+
+Each call saved a 321,150-byte log, searched for a timestamp near the end and read the matching page. We used the default native search setting, PostgreSQL 17.12 on the same host and a pool of ten connections. Each column covers 2,880 successful calls with a scripted model. Timings exclude remote inference.
+
+| Metric | 8 clients | 24 clients |
 | --- | ---: | ---: |
-| Calls/s | 284.12 | 258.14 |
-| Mean grep | 5.91 ms | 3.78 ms |
-| p99 latency | 85.50 ms | 107.41 ms |
+| Calls/s | 322.20 | 315.51 |
+| Median | 20.85 ms | 59.43 ms |
+| p95 | 41.23 ms | 152.80 ms |
+| p99 | 95.43 ms | 262.41 ms |
 
-| 24 clients | Before | After |
-| --- | ---: | ---: |
-| Calls/s | 245.43 | 264.59 |
-| Mean grep | 24.49 ms | 15.22 ms |
-| p99 latency | 557.77 ms | 246.54 ms |
+Throughput stayed close to 320 calls/s as concurrency tripled, while median latency nearly tripled. At 24 clients, calls spent an average of 35.98 ms acquiring connections. Measure pool wait and write latency on your deployment, especially with a remote database.
 
-Throughput fell 9.1% at eight clients and rose 7.8% at 24. The revised version was faster in three of six paired rounds at each concurrency. See [test conditions and phase timings](docs/benchmarks.md#postgresql-literal-search) and [file and JDBC comparisons](docs/benchmarks.md#concurrent-replay).
-
-A separate [11,520-call comparison](docs/benchmarks.md#isolating-the-native-search-setting) kept the revised code fixed. Enabling `jdbc.native-search` raised throughput from 268 to 322 calls/s at eight clients and from 269 to 316 at 24. The 24-client p99 was similar at 261 and 262 ms. These measurements cover a late ASCII lookup on one host.
+[Workload and search settings](docs/benchmarks.md#postgresql-literal-search) · [PostgreSQL operations](docs/postgresql.md)
 
 ## Build and test
 

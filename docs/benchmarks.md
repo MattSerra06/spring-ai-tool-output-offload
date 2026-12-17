@@ -1,29 +1,18 @@
 # Performance measurements
 
-[Agent cost and latency](#agent-benchmark-with-and-without-storage) · [Preview size](#choosing-a-retrieval-strategy) · [Preview and storage](#preview-size-and-storage-performance) · [Earlier load tests](#concurrent-replay)
+[Agent cost and latency](#agent-benchmark-with-and-without-storage) · [Preview size](#choosing-a-retrieval-strategy) · [PostgreSQL search](#postgresql-literal-search) · [Pool and compression](#postgresql-under-load)
 
 ## PostgreSQL literal search
 
 We replayed the [2,000-line BGL log](https://github.com/logpai/loghub/blob/master/BGL/BGL_2k.log) through a Spring AI `ChatClient`. A scripted model requested the log, searched for a timestamp on line 1,522 and read the matching page. Each call stored 321,150 bytes, produced the expected record and executed the original tool once. No inference or MCP transport was timed.
 
-### Comparing the previous and revised implementations
-
-The baseline was `9caf5d0`. The revision under test added database search, a streaming suffix check and batch planning. All 5,760 measured calls completed. The number of pool checkouts fell from four to three for every call. The time spent in the grep phase fell at both client counts.
-
-| Clients | Version | Calls/s | p50 ms | p95 ms | p99 ms | Mean save ms | Mean grep ms | Mean read ms | Mean pool wait ms |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 8 | Previous | 284.12 | 23.96 | 48.71 | 85.50 | 17.78 | 5.91 | 3.37 | 0.01 |
-| 8 | Revised | 258.14 | 25.96 | 62.94 | 107.41 | 22.77 | 3.78 | 3.48 | 0.05 |
-| 24 | Previous | 245.43 | 69.36 | 183.06 | 557.77 | 49.35 | 24.49 | 15.44 | 46.51 |
-| 24 | Revised | 264.59 | 72.17 | 183.41 | 246.54 | 53.51 | 15.22 | 15.76 | 43.99 |
-
-At eight clients, slower saves outweighed the shorter grep phase. At 24 clients, p95 barely changed and p99 fell. The revised implementation won only three of six paired batches at each concurrency. These results show variability on a shared host. They do not establish a general throughput gain or a PostgreSQL client limit.
-
-We used two Java 21 processes with four active processors each, a ten-connection HikariCP pool per process and one PostgreSQL 17.12 server. The column used `EXTERNAL`. We kept `fsync`, `synchronous_commit` and `full_page_writes` enabled and used `max_wal_size=4GB`. Each process warmed up with 240 calls at each concurrency. We then alternated process order and client count order for six rounds of 240 calls per combination. Throughput divides calls by total batch time. Percentiles use nearest ranks on complete client calls. Phase timings include the Spring AI loop. Pool waits are already included in the phases.
-
 ### Isolating the native search setting
 
-We then ran 11,520 more calls with the same revised binaries in both JVMs, changing only `jdbc.native-search` between them. The protocol above ran for twelve measured rounds per combination with the initial process order reversed. Each row covers 2,880 successful calls. The same 4 → 3 checkout reduction held on every call.
+We ran 11,520 calls with the same application in two Java 21 processes, changing only `spring.ai.tool-result-store.jdbc.native-search`. Each process used four active processors and a ten-connection HikariCP pool. The local PostgreSQL 17.12 server used `EXTERNAL` storage and `max_wal_size=4GB`. We kept `fsync`, `synchronous_commit` and `full_page_writes` enabled.
+
+Each process warmed up with 240 calls at each concurrency. We then alternated process order and client count order for twelve rounds of 240 calls per combination. Each row covers 2,880 successful calls. Each call acquired a connection three times with native search enabled and four times with streaming.
+
+Throughput divides calls by total batch time. Percentiles use nearest ranks on complete client calls. Phase timings include the Spring AI loop. Pool waits are already included in the phases.
 
 | Clients | Native search | Calls/s | p50 ms | p95 ms | p99 ms | Mean save ms | Mean grep ms | Mean read ms | Mean pool wait ms |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -50,7 +39,7 @@ A separate grep control with 20 matches of a 1,024-unit literal and a 512-token 
 
 ## Deterministic manifest checks
 
-We ran the five manifest scenarios below against the revised implementation with the default 128-token preview and 2,048-token page. A scripted Spring AI model used each of three paths for three seeds on files and PostgreSQL 17.12. The paths were storage disabled, a literal read, and a grep. The six-row manifest stayed inline in every case. The receipt task required a second business tool using the tracking code from the manifest.
+We ran the five manifest scenarios below with the default 128-token preview and 2,048-token page. A scripted Spring AI model used each of three paths for three seeds on files and PostgreSQL 17.12. The paths were storage disabled, a literal read, and a grep. The six-row manifest stayed inline in every case. The receipt task required a second business tool using the tracking code from the manifest.
 
 All 90 calls returned the expected code. Each called the manifest tool once. The 48 stored results took one retrieval each. These checks cover the data path. They do not measure a remote model’s tool choice, token usage, cost or latency.
 
@@ -60,7 +49,7 @@ We ran **168 tasks** (467 model calls) through Spring AI `ChatClient.call()` wit
 
 - **Off** disables the advisor and sends the full result.
 - **512-token preview** uses the previous defaults, with a 4,096-token threshold and 2,048-token pages.
-- **Compact** keeps the threshold and sets `preview-tokens=128` and `page-tokens=256`. We skipped Compact for the small manifest because it stays inline.
+- **Compact** keeps the threshold and sets `preview-tokens=128` and `page-tokens=256`. We skipped Compact for the small manifest because it stays inline. The [storage checks](#offload-thresholds-and-page-size) explain why the additional tool definitions still cost tokens.
 
 The current defaults combine a 128-token preview with 2,048-token pages. The [scripted comparison](#choosing-a-retrieval-strategy) isolates the effect of preview size.
 
@@ -86,6 +75,29 @@ Each row covers 12 attempts, including incorrect answers. For each scenario, we 
 **When to enable storage.** On six rows, the retrieval tool definitions added 560 input tokens across two calls even though the result stayed inline. If results are always small, disable storage with `spring.ai.tool-result-store.enabled=false`. For a 300-row tracking lookup, Compact cut cost by 79% but added a model turn and took 4.52 s instead of 2.30 s. Across the 96 tasks that stored a manifest, the agent used `grep_tool_result` 52 times and `read_tool_result` 44 times. All 96 returned the exact code.
 
 **At about 1 MiB**, Compact reduced total tokens by 99.51% and estimated cost by 99.76%. Sending the full manifest triggered long-context pricing and an average of 353,944 cache-write tokens per task. Compact was faster in 8 of 12 pairs. Mean time fell from 7.67 to 5.21 s for Astra but rose from 2.62 to 5.52 s for Sol. These tasks required one short lookup. Summarizing a whole document may require many pages.
+
+### How often was storage faster?
+
+Each pair uses the same model, task and synthetic manifest. The counts below compare elapsed time with storage enabled against sending the full result. The columns count faster attempts out of twelve. Unsuccessful answers remain in the comparison. The six-row result stayed inline, so we skipped the Compact variant.
+
+| Task | 512-token preview | Compact |
+| --- | ---: | ---: |
+| Tracking · 6 rows | 3/12 | — |
+| Tracking · 300 rows | 1/12 | 1/12 |
+| Receipt · 300 rows | 0/12 | 0/12 |
+| Tracking · 4,260 rows | 3/12 | 3/12 |
+| Tracking · 13,650 rows | 8/12 | 8/12 |
+
+The larger input did not improve latency for every model. On the 1 MiB lookup, the following times are means of three attempts per model. The last column counts pairs in which Compact finished sooner.
+
+| Model | Full result | Compact | Faster |
+| --- | ---: | ---: | ---: |
+| Luna | 5.19 s | 2.22 s | 3/3 |
+| Terra | 4.64 s | 3.98 s | 2/3 |
+| Sol | 2.62 s | 5.52 s | 0/3 |
+| Astra | 7.67 s | 5.21 s | 3/3 |
+
+These samples cover targeted lookups. The four measured sizes do not establish a general break-even point. A task that needs the entire document may require several retrieval calls.
 
 <details>
 <summary>Per-model results and timing variation</summary>
@@ -194,6 +206,44 @@ The 467 calls cost an estimated USD 35.4134. A separate Luna setup call (108 inp
 
 </details>
 
+## Offload thresholds and page size
+
+The [default limits](../README.md#why-these-defaults) separate the decision to save a tool response from the size of the next model message. The remote trials did not sweep the 4,096 and 8,192 thresholds. These local checks show what they do.
+
+### What gets stored?
+
+We replayed the same three seeds per manifest size as the remote tracking task. We serialized the tool output as a JSON string and passed it through `ToolResultProcessor` with Spring AI’s `JTokkitTokenCountEstimator` (CL100K_BASE) and an in-memory store counting writes. Each batch contained a single text result. We ran each seed with page budgets of 256 and 2,048. Both produced the same storage decisions.
+
+| Rows | Serialized bytes | Estimated tool tokens | Writes per result |
+| ---: | ---: | ---: | ---: |
+| 6 | 505–509 | 166–167 | 0 |
+| 300 | 23,327–23,333 | 7,893–7,912 | 1 |
+
+The six-row text was unchanged. In the remote trials both modes used two model calls and averaged 23 output tokens. Enabling the starter added an average of 560 input tokens from the read and grep definitions, taking total usage from 429 to 989 tokens. Neither retrieval tool ran. These provider totals cover the whole task. The storage decision uses only the estimated tool text above.
+
+We also ran the processor with repeated single-token strings immediately below, at and above both thresholds. Each case ran three times. All results in the batch checks were individually within the 4,096-token limit.
+
+| Input in estimated tokens | Total | Writes |
+| --- | ---: | ---: |
+| 4,095 or 4,096 | ≤4,096 | 0 |
+| 4,097 | 4,097 | 1 |
+| 3,000 + 3,000 + 2,191 | 8,191 | 0 |
+| 3,000 + 3,000 + 2,192 | 8,192 | 0 |
+| 3,000 + 3,000 + 2,193 | 8,193 | 1 |
+| 3,000 + 3,000 + 3,000 | 9,000 | 1 |
+
+### How much fits in a page?
+
+We read from offset zero through the first 50 rows of each saved 300-row manifest, including the header. Each call followed the previous `nextOffset`. We stopped once the start of row 51 was reached or passed. We verified each page against the original text and checked its serialized token count.
+
+| Manifest | Target tokens | 256-token pages | 2,048-token pages |
+| --- | ---: | ---: | ---: |
+| 1 | 1,322 | 7 reads | 1 read |
+| 2 | 1,329 | 7 reads | 1 read |
+| 3 | 1,324 | 7 reads | 1 read |
+
+The page budget includes escaped content, the offset and continuation metadata. The number of reads measures tool calls only. No provider requests were made in this check. For a single tracking code, one grep excerpt already contained the answer.
+
 ## Choosing a retrieval strategy
 
 If the source supports filtering by ticket, use it to avoid sending or storing the whole document. Otherwise, try a short preview and a literal query. Use `read_tool_result` with a query for a passage around the first match. Use `grep_tool_result` for several short matches.
@@ -237,80 +287,13 @@ Qwen3 supplied a JSON pointer for plain text in all six first searches on stored
 
 </details>
 
-## Preview size and storage performance
-
-We compared revision `9caf5d0` with revision `6087bf4`. For the same [2,000-line log](https://github.com/logpai/loghub/blob/master/BGL/BGL_2k.log), each scripted `ChatClient.call()` stored the result, searched for a timestamp and read the matching page. All **11,520 measured calls** returned the expected record with a single invocation of the source tool.
-
-| Store | Clients | Calls/s before → after | p50 ms | p95 ms | Faster batches |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Local files | 8 | 685.7 → 905.0 | 8.32 → 5.92 | 25.16 → 17.70 | 5/6 |
-| Local files | 24 | 648.0 → 793.1 | 20.01 → 13.77 | 66.79 → 60.58 | 6/6 |
-| PostgreSQL | 8 | 132.5 → 111.3 | 29.92 → 29.10 | 206.67 → 241.19 | 3/6 |
-| PostgreSQL | 24 | 196.5 → 189.5 | 87.40 → 79.47 | 281.66 → 354.54 | 3/6 |
-
-Local throughput rose by 32% at 8 clients and 22% at 24. **PostgreSQL throughput fell by 16% and 4%** in this run. At 8 clients the mean search phase fell from 8.10 to 5.35 ms, while the phase before search grew from 46.40 to 62.08 ms. Of the 20 new calls over 500 ms at 8 clients, 16 spent over 500 ms before search. PostgreSQL reported WAL write waits during the slowest call.
-
-<details>
-<summary>Storage controls, allocation and search measurements</summary>
-
-We used Java 21, four CPUs, two warmed JVMs alternating order, PostgreSQL 17.12 on the same host, ten HikariCP connections per JVM, synchronous commits and `max_wal_size=4GB`. Each table entry covers six batches of 240 calls per version after one warm-up batch. Throughput divides total calls by total batch time. Latencies are nearest-rank percentiles. The comparisons below used separate runs.
-
-**JDBC binding.** With the new preview and scanner held constant, one JVM alternated three insert strategies on the same database. We ran 12 batches of 120 calls per strategy and concurrency, rotating all six orders twice, with `max_wal_size=8GB`. At 24 clients the original byte array binding reached 259.6 calls/s, encoding before checkout reached 255.2, and encoding before checkout with a known-length binary stream reached 291.8. The stream beat the original in 7 of 12 pairs at 24 clients and 4 of 12 at 8. These results do not establish a consistent throughput advantage.
-
-**Storage sensitivity.** Repeating just the PostgreSQL comparison with its data directory on a temporary memory filesystem gave 308.4 → 294.4 calls/s at 8 clients and 293.2 → 332.8 at 24. The 24-client p95 fell from 150.69 to 133.32 ms. This diagnostic removes persistent storage latency and cannot predict durable database performance. Measure WAL waits, connection checkout and p95 on the deployment hardware before sizing the pool.
-
-**First literal match.** Median elapsed time to open a 1 MiB ASCII result, find one short literal and extract up to 96 characters. Each cell covers 135 searches over three JVM runs. This excludes tokenization and model calls. Grep may continue scanning for more matches.
-
-| Target | Local ms before → after | PostgreSQL ms before → after |
-| --- | ---: | ---: |
-| Near the start | 0.17 → 0.16 | 0.78 → 0.71 |
-| Middle | 1.89 → 0.65 | 4.81 → 3.06 |
-| Near the end | 3.61 → 1.10 | 8.52 → 5.44 |
-| Absent | 3.59 → 1.15 | 8.80 → 5.15 |
-
-In this earlier revision, a separate in-memory stress test used a 32-character query consisting of 31 repeated letters and a different last character. Searching 1 MiB of the repeated letter took 5.93 → 7.14 ms (median of six batches of 20 scans). See [the follow-up scanner experiment](#literal-scanner) for the later suffix check.
-
-**Writing 1 MiB.** Median heap allocations on the calling thread, measured with `ThreadMXBean` over 90 writes per case. The input string was already in memory. The file writer uses bounded buffers. JDBC retains one UTF-8 array and avoids an additional driver copy. Heap savings did not always translate into lower latency. On mixed text, median JDBC write time went from 10.51 to 13.06 ms. For a smaller 24 KiB ASCII write, median file time went from 0.42 to 0.46 ms.
-
-| Input | Local KiB before → after | PostgreSQL KiB before → after |
-| --- | ---: | ---: |
-| ASCII | 1,028 → 36 | 2,050 → 1,026 |
-| Mixed ASCII, accented letters and emoji | 2,948 → 33 | 3,970 → 2,946 |
-
-</details>
-
-## Concurrent replay
-
-All **34,560 measured calls** returned the expected record with one source tool invocation per call. Each Spring AI `ChatClient.call()` stored a fresh copy of the [Loghub Blue Gene/L sample](https://github.com/logpai/loghub/blob/master/BGL/BGL_2k.log) (2,000 real log entries, 317,150 input bytes, 321,150 stored bytes). A scripted model searched for a timestamp on line 1,522 and read the matching page. The timings exclude remote inference and MCP transport.
-
-| Store | Clients | Requests/s before → after | Change | p50 ms before → after | p95 ms before → after | p99 ms before → after |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Local files | 1 | 76.3 → 136.6 | +79% | 11.8 → 5.8 | 18.6 → 11.6 | 30.4 → 42.6 |
-| PostgreSQL | 1 | 42.7 → 59.6 | +40% | 19.2 → 12.0 | 53.4 → 33.3 | 90.2 → 115.2 |
-| Local files | 8 | 251.3 → 392.2 | +56% | 24.5 → 12.4 | 52.7 → 40.6 | 77.7 → 118.9 |
-| PostgreSQL | 8 | 139.8 → 116.1 | -17% | 47.1 → 37.0 | 114.6 → 176.3 | 207.3 → 559.7 |
-| Local files | 24 | 241.7 → 485.6 | +101% | 69.5 → 28.8 | 154.2 → 103.9 | 681.1 → 155.2 |
-| PostgreSQL | 24 | 108.9 → 171.3 | +57% | 145.2 → 109.0 | 373.4 → 263.1 | 961.8 → 545.2 |
-
-We ran three campaigns each for `e62078d` and `b191a07` (optimized). Each campaign used a fresh database and JVM, 240 warm-up calls per store and four batches of 240 calls per store and client count, alternating store order. Each before or after value covers 2,880 calls with no think time. Throughput divides calls by total batch time. Latencies cover the full client call and use nearest-rank percentiles. All batches are included.
-
-The host had a four-CPU quota. Tests used Java 21, a 2 GiB maximum heap, the original 512-token preview and 2,048-token pages, and PostgreSQL 17.12 in a local container with ten HikariCP connections and `max_wal_size=1GB`. Some runs shared the machine with a separate remote model check. Host load, JVM warm-up and disk stalls varied. Local file writes and synchronous PostgreSQL commits have different durability costs.
-
 ## PostgreSQL under load
 
-This section covers the earlier `e62078d` to `b191a07` streaming comparison. See [the later native search comparison](#postgresql-literal-search) for current behavior.
+Slow writes can occupy the whole pool and delay reads. In a separate streaming test, one batch fell to 31.0 calls/s during a checkpoint whose slowest file sync took 5.04 s. One sample showed the checkpointer in `DataFileSync`, nine connections waiting on `WALWrite` and one on `WalInitSync`. Write-ahead log waits also occurred outside checkpoints. A short benchmark can miss these stalls.
 
-At 24 clients, the library reduced pool checkouts from **seven to four per call**. Each call still performs one insert and one page read. The scanner in `b191a07` used two slice queries instead of five. Mean cumulative time inside HikariCP’s `getConnection()` went from 94.0 to 64.7 ms per call. This includes scheduling and validation.
+**JDBC control.** A separate JDBC client ran four transactions per request (insert, two slices and a page read) with precomputed payload and offset, skipping tokenization, scanning and Spring AI. With 4,320 measured calls per case it reached 264.0 calls/s at 8 clients and 357.6 at 24. Raising `max_wal_size` to 4 GB gave 333.9 at 24. These separate runs show that PostgreSQL can serve 24 clients here. They cannot isolate framework overhead or establish an optimal WAL size.
 
-An earlier baseline reached 80.1 calls/s with a 3.84 s p99 at 24 clients. In the new baseline, one batch fell to 31.0 calls/s during a checkpoint whose slowest file sync took 5.04 s. At one sample the checkpointer was in `DataFileSync`, nine connections were waiting on `WALWrite` and one on `WalInitSync`. Slow writes can occupy the whole pool and delay reads. Waits on the write-ahead log (WAL) also occurred outside checkpoints.
-
-As a sensitivity check, excluding the fourth batch from **every** run gives 152.9 → 168.9 calls/s at 24 clients. The baseline stall accounts for part of the observed gain. The mean search stage fell from 80.4 to 38.7 ms, while the subsequent read stage rose from 19.3 to 24.4 ms. Both stages include connection acquisition.
-
-**Eight-client regression.** Throughput fell by 17% in the main replay even though median latency improved. All eight optimized calls over one second were in a single batch. Each spent more than 1.8 s before grep, with frequent WAL waits and negligible checkout delay. A separate control kept eight clients active and alternated two warmed JVMs on the same database, reversing order each round. With `max_wal_size=4GB` and no checkpoint during the ten pairs of 240-call batches, throughput went from 148.9 to 210.2 calls/s. The optimized version was faster in nine pairs but p99 increased from 133.3 to 212.2 ms. The throughput gain depends on workload and storage conditions.
-
-**JDBC control.** A separate client ran the four transactions with precomputed payload and offset, skipping tokenization, scanning and Spring AI. With 4,320 measured calls per case it reached 264.0 calls/s at 8 clients and 357.6 at 24. Raising `max_wal_size` to 4 GB gave 333.9 at 24. These separate runs show that PostgreSQL can serve 24 clients here. They cannot isolate framework overhead or establish an optimal WAL size.
-
-**Pool and compression.** Each row represents one short run of 2,400 measured calls with 24 clients, the optimized library and `max_wal_size=4GB`. Checkout time is the average across calls, adding up the four checkouts in each call.
+**Pool and compression.** Each row represents one short run of 2,400 measured calls with 24 clients, streaming search and `max_wal_size=4GB`. Checkout time is the average across calls, adding up the four checkouts in each call.
 
 | Connections | PostgreSQL storage | Mean bytes per value | Calls/s | Checkout ms | p95 call ms |
 | ---: | --- | ---: | ---: | ---: | ---: |

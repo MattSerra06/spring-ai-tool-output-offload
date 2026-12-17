@@ -51,6 +51,14 @@ Une réponse assistant peut demander plusieurs appels. Les résultats correspond
 4. Le processeur reconstruit uniquement le dernier message en préservant ses métadonnées et les [parties structurées](https://github.com/spring-projects/spring-ai/blob/v2.1.0/spring-ai-model/src/main/java/org/springframework/ai/chat/messages/part/ToolResultPart.java#L27-L91). L’ordre reste stable même si des identifiants sont absents ou répétés. Le [builder de message](https://github.com/spring-projects/spring-ai/blob/v2.1.0/spring-ai-model/src/main/java/org/springframework/ai/chat/messages/ToolResponseMessage.java#L186-L216) ajoute les parties à la liste, donc la reconstruction démarre avec un builder vide.
 5. Les lectures sont déjà plafonnées et ne sont jamais réarchivées. Si trop de pages sont demandées ensemble, le processeur peut demander au modèle de réduire le parallélisme. Si les références seules dépassent le budget, il lève une exception explicite. À ce stade les outils ont déjà été exécutés.
 
+### Pourquoi ces plafonds ?
+
+Le seuil individuel de 4 096 tokens et celui de 8 192 par lot permettent de renvoyer directement deux résultats de taille maximale. Ils limitent aussi le cumul des réponses parallèles. Ce sont des points de départ configurables. Les [tests aux limites](benchmarks.md#offload-thresholds-and-page-size) confirment qu’une réponse seule de 4 096 tokens reste intacte et que celle de 4 097 déclenche une écriture.
+
+Sur les trois manifestes de six lignes, le texte sérialisé représentait 166 à 167 tokens. Aucune écriture ni relecture n’a eu lieu. Les définitions des deux outils ont ajouté en moyenne 560 tokens d’entrée sur les deux appels au modèle. Augmenter le seuil ne supprime pas ce coût.
+
+L’aperçu de 128 tokens limite le texte répété dans les tours suivants. Dans 80 essais déterministes, il a réduit l’entrée estimée de 14 à 26 % par rapport à 512 tokens, à taille de page constante. Pour récupérer les 50 premières lignes de chacun des trois manifestes de 300 lignes, il a fallu une lecture avec les pages de 2 048 tokens et sept avec celles de 256. Une recherche ciblée peut suffire pour un identifiant.
+
 ## Accès aux résultats
 
 Le modèle peut localiser plusieurs occurrences littérales avec `grep_tool_result` ou aller directement à la première avec `read_tool_result` et une `query`. Les deux appels limitent le parcours à `max-scan-chars` positions de départ, par défaut 1 048 576 unités UTF-16. Si la limite interrompt la recherche, il faut redonner la même requête avec le `nextOffset` obtenu. Une fois la valeur trouvée, la lecture continue sans filtre. Le [guide des outils](../README.md#find-a-match-and-read-its-context) détaille les réponses. Le [comparatif des agents](../research/agent-tool-outputs.md) explique le choix de positions dans le texte pour les documents JSON sur une seule ligne.
