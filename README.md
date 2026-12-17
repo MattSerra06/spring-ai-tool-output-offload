@@ -235,9 +235,11 @@ When the answer is on the line before or after a match, `grep_tool_result` can r
 
 - `before` and `after` are optional integers from 0 to 5. Set both to the same number for symmetric context, like [ripgrep](https://github.com/BurntSushi/ripgrep)'s `-C`. The search remains literal and runs inside the application or database.
 - A positive count includes the matching line and up to the requested adjacent lines. `offset` always points to the match. `contentOffset` points to the beginning of the returned text in the same selection. Use either with `read_tool_result` for a longer passage.
-- The window extends at most 512 UTF-16 units on either side of the literal. Long lines and tight token budgets can shorten excerpts. Nearby matches may repeat text. Omit context if the match itself answers the question.
+- The window extends at most 512 UTF-16 units on either side of the literal. Long lines and tight token budgets can shorten excerpts. Nearby matches may repeat text. Omit context when the default excerpt already contains the answer.
 
-In [scripted tests](docs/benchmarks.md#grep-with-nearby-lines) with identical tool descriptions and short prompts, fetching one preceding line saved 60% of task tokens. Adding an unnecessary line for eight matches increased usage by 12%.
+In [scripted tests](docs/benchmarks.md#grep-with-nearby-lines) with identical tool descriptions and short prompts, fetching one preceding line saved 60.1% of estimated task tokens compared with grep followed by a read. Adding an unnecessary line for eight matches increased usage by 11.4%.
+
+For raw text without a line feed in the search window, grep treats an unescaped `\n` sequence as a line break to support JSON-encoded logs. This can split plain text containing a literal backslash and `n`. A string selected by JSON Pointer has already been decoded and uses actual line feeds only.
 
 **Continue a search.** Grep returns up to 20 non-overlapping matches per page. With zero or omitted line counts, excerpts start at each match and span up to 96 UTF-16 units. The token budget can reduce either limit. Repeat with the same `query`, `pointer` and line counts, using the search response’s `nextOffset`, even when `matches` is empty. Stop when `nextOffset` is absent.
 
@@ -259,6 +261,7 @@ spring:
       page-tokens: 2048
       max-scan-chars: 1048576
       time-to-live: 1h
+      cleanup-enabled: true
       cleanup-interval: 10m
       jdbc:
         initialize-schema: embedded
@@ -282,7 +285,7 @@ The two offload thresholds decide **when to save**. The preview and page budgets
 
 **One batch.** The 16,384-token budget lets two full-size results through. Three 6,000-token results total 18,000. Replacing just one with a preview of up to 128 leaves at most 12,128. This is a guardrail for parallel calls. The single-result benchmark did not optimize the batch size.
 
-**Upgrading.** To retain the previous behavior, set both `max-result-tokens: 4096` and `max-batch-tokens: 8192`. If you already set a batch limit below 8,192, explicitly set a result limit that fits it before upgrading.
+**Upgrading.** To retain the previous behavior, set both `max-result-tokens: 4096` and `max-batch-tokens: 8192`. If you configure only a smaller batch limit, Boot caps the default result limit at that value. An explicit result limit above the batch limit fails validation.
 
 **Preview.** Most lookups need only a reference and enough context to choose the next action. In [80 scripted tasks with a 4,096-token threshold](docs/benchmarks.md#choosing-a-retrieval-strategy), reducing the preview from 512 to 128 while keeping pages at 2,048 cut estimated cumulative input by 14–26%. All 80 returned the expected code. The budget includes the reference, tool names and JSON metadata. A tight batch may leave room only for a reference and the read tool name.
 
@@ -296,7 +299,7 @@ The two offload thresholds decide **when to save**. The preview and page budgets
 - **Search.** `max-scan-chars` bounds the work of a single search, including misses. The default allows 1,048,576 candidate start positions in UTF-16 units per literal search, including read queries. Use `nextOffset` to resume. The limit must be positive and excludes initial positioning, JSON selection, buffered lookahead and the returned page. `page-tokens` applies to both tools, including JSON escaping.
 - **Opt out.** Set `enabled` to `false` to disable this auto-configuration. Use `type: file` to require local storage even with a data source.
 - **Store selection.** `auto` picks JDBC when the JDBC module and a single or primary data source are present, otherwise local files. Explicit `jdbc` fails fast when the required infrastructure is missing. A custom `ToolResultStore` bean takes precedence.
-- **Lifetime.** Expired results are immediately unreadable. A background task removes them after singleton initialization and then waits `cleanup-interval` between sweeps. Reads do not extend their lifetime.
+- **Lifetime.** Expired results are immediately unreadable. A background task removes them after singleton initialization and then waits `cleanup-interval` between sweeps. Reads do not extend their lifetime. For replicas sharing a store, keep one sweeper active and set `cleanup-enabled: false` on the others.
 - **JDBC.** Each cleanup statement deletes up to `cleanup-batch-size` expired rows. Set `native-search: false` to always scan streams. See [PostgreSQL configuration](docs/postgresql.md#search-a-stored-result) for eligibility and trade-offs.
 
 ## Isolation and failure handling
@@ -347,7 +350,7 @@ File storage writes the expiry header and encodes the text incrementally in UTF-
 | --- | --- |
 | First raw page, next page or match on the last raw grep page | One bounded file read or SQL `SUBSTRING` on a cursor hit. The store checks expiry on every request. |
 | Literal search | Eligible raw searches use one bounded PostgreSQL query. Otherwise the scanner reads forward with bounded memory. JDBC fetches 64 KiB first and up to 256 KiB per subsequent query, checking the key and expiry on each fetch. Later slices can read ahead of a match. A missing literal may require scanning the entire result over several calls. |
-| Arbitrary offset or lost cursor | Resumes at the nearest earlier byte position or scans from the start. Each request retains at most 256 positions across all results, including raw hits, page boundaries and checkpoints every 65,536 UTF-16 units. |
+| Arbitrary offset or lost cursor | After native search verifies ASCII, raw reads can seek directly to any valid offset. Otherwise the reader resumes at the nearest earlier byte position or scans from the start. Each request retains at most 256 positions across all results, including raw hits, page boundaries and checkpoints every 65,536 UTF-16 units. |
 | JSON Pointer | Parses the UTF-8 stream directly, validates the suffix and materializes the selected value on each call. Prefer a narrow pointer or raw search for very large documents. |
 
 Custom `ToolResultStore` implementations should override both `read` and `openStream` for efficient retrieval. The defaults load the entire value using `find`. Store immutable UTF-8 values and return an empty optional for missing or expired keys. Configure tool-call limits, connection timeouts and storage quotas at the application level. Treat retrieved content as untrusted input.

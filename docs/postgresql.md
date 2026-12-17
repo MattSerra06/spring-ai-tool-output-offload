@@ -23,6 +23,7 @@ spring:
     tool-result-store:
       type: jdbc
       time-to-live: 1h
+      cleanup-enabled: true
       cleanup-interval: 10m
       jdbc:
         initialize-schema: never
@@ -40,10 +41,18 @@ The optimization requires all of the following.
 
 - The request saved the immutable result and still knows its UTF-16 length. Only the application supplies this hint.
 - The UTF-8 byte length matches the UTF-16 length, so every position in the stored text maps to exactly one byte. PostgreSQL also checks the stored size to skip compressed values.
-- More than 65,536 units remain at the requested offset. The query contains at most 32 UTF-16 units. The scan budget is at most 4,194,304 candidate starts, with at most 20 hits and 65,536 units per excerpt.
+- The full result exceeds 65,536 UTF-16 units. Even a short suffix qualifies because locating it in a stream can require scanning the entire prefix. The query contains at most 32 UTF-16 units. The scan budget is at most 4,194,304 candidate starts, with at most 20 hits and 65,536 units per excerpt.
 - The lookup addresses raw text. JSON Pointer selections have independent offsets.
 
 For other cases the reader scans a stream and checks expiry when it fetches each slice. When a database check rules out a result, the fallback can cost an extra round trip. A failed SQL operation produces a storage error. Set `spring.ai.tool-result-store.jdbc.native-search=false` to use streaming consistently, for example when most data is compressed or multilingual. Compare [the same workload with each setting](benchmarks.md#isolating-the-native-search-setting).
+
+### Follow-up reads and concurrency
+
+A completed native search, including one with no matches, confirms the whole immutable result is ASCII. The same reader can then use `offset` or `contentOffset` directly in a single `SUBSTRING`. With the default 2,048-token page, it requests at most 8,194 bytes instead of the general UTF-8 range of 24,580 bytes. These are request bounds. Actual transfer depends on the remaining bytes and the driver.
+
+The primary key locates one result. A text index across rows would add work to every insert without helping locate a byte range in that row. The expiry index supports the ordered cleanup query. Check both plans with `EXPLAIN (ANALYZE, BUFFERS)` on representative data. PostgreSQL may prefer a sequential scan on small tables.
+
+Standalone reads use the normal `JdbcTemplate` connection lifecycle. Inside a Spring transaction, the store keeps the caller's transaction and uses savepoints for statement errors. Reads do not request row locks. Schema changes can still block reads, and concurrent deletes may wait on each other. See the [concurrent retrieval measurements](benchmarks.md#concurrent-context-search-and-read).
 
 ## Choose a storage policy
 
@@ -80,9 +89,11 @@ One PL/pgSQL session read warm data in 24,580-byte pages at byte offsets 228,286
 
 ## Manage expiry and cleanup
 
-The settings above show the default retention and cleanup limits. Each database read checks expiry against the application clock, even before cleanup deletes the row. Keep application clocks synchronized. Rolling back a Spring transaction also discards results saved within it.
+The settings above show the default retention and cleanup limits. Each read binds the application clock after acquiring its connection. A result that expires in the pool queue is already inaccessible, even before cleanup deletes the row. Keep application clocks synchronized. Rolling back a Spring transaction also discards results saved within it.
 
-Each instance starts a sweep after initialization and waits `cleanup-interval` after each sweep finishes. A sweep fixes the expiry cutoff at its start and deletes the oldest expired rows first. It stops when a batch deletes fewer rows than `cleanup-batch-size`.
+By default each instance starts a sweep after initialization and waits `cleanup-interval` after each sweep finishes. A sweep fixes the expiry cutoff at its start and deletes the oldest expired rows first. It stops when a batch deletes fewer rows than `cleanup-batch-size`.
+
+For a shared store, run one sweeper and set `spring.ai.tool-result-store.cleanup-enabled=false` on the other instances. This skips both startup and periodic cleanup. Arrange failover for the sweeper or schedule `ToolResultStore.deleteExpired()` externally. Expiry checks remain active on every instance. Keep cleanup enabled for independent local stores.
 
 Each batch commits separately unless the caller already has a transaction on the same data source. Concurrent sweeps can wait on row locks. Reduce the batch size to shorten transactions and monitor dead tuples and autovacuum as expired rows accumulate.
 

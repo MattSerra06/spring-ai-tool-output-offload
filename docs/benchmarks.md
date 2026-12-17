@@ -4,7 +4,7 @@
 
 ## Grep with nearby lines
 
-Use `before` or `after` when the answer lies close to a known literal. A single grep can replace a search followed by one or more reads. For a value on the matching line, omit both options. For a long passage, read from the match directly.
+Use `before` or `after` when the answer lies close to a known literal. A single grep can replace a search followed by one or more reads. Omit both options when the answer fits within the default excerpt, which starts at the match and spans up to 96 UTF-16 units. For a long passage, read from the match directly.
 
 ### Estimated tokens per task
 
@@ -12,43 +12,43 @@ We ran **720 local scripted tasks** with Spring AI, ten synthetic logs per case,
 
 | Evidence needed | Original | Same strategy¹ | With context² |
 | --- | ---: | ---: | ---: |
-| Small inline result | 1,155 | 1,077 | 1,077 |
-| One code at the match | 1,893 | 1,777 | 1,778 |
-| One line after the match | 3,793 | 3,678 | 1,802 |
-| One line before the match | 4,704 | 4,555 | 1,802 |
-| One line before each of three matches | 8,983 | 8,820 | 1,914 |
-| Eight codes on matching lines | 2,190 | 2,071 | 2,316 |
+| Small inline result | 1,155 | 1,101 | 1,101 |
+| One code at the match | 1,894 | 1,814 | 1,815 |
+| One line after the match | 3,793 | 3,712 | 1,836 |
+| One line before the match | 4,712 | 4,600 | 1,836 |
+| One line before each of three matches | 8,980 | 8,877 | 1,948 |
+| Eight codes on matching lines | 2,189 | 2,110 | 2,350 |
 
-¹ The original uses the tool definitions at `dbfbe5b`. The middle column repeats the original tool calls with the new definitions. The full set of schemas in this fixture dropped from 402 to 363 estimated tokens per request. This accounts for the savings on small inline results.
+¹ The original uses the tool definitions at `dbfbe5b`. The middle column repeats the original tool calls with the new definitions. The full set of schemas in this fixture dropped from 402 to 375 estimated tokens per request. This accounts for the savings on small inline results.
 
 ² The final column uses the new definitions and requests one adjacent line where indicated. The first two controls keep the same calls. The last case deliberately requests an unnecessary following line. Small variations come from random reference IDs.
 
-### Effect of the extra line alone
+### Retrieval strategies with identical tool definitions
 
 Both sides here use identical tool definitions. Negative changes mean fewer total tokens. We appended 4,096 single-token words to the longer prompts, repeated at every turn.
 
 | Evidence | Model calls | Short prompt | Longer prompt |
 | --- | ---: | ---: | ---: |
-| Following line | 3 → 3 | −51.0% | −11.7% |
-| Preceding line | 4 → 3 | −60.4% | −32.7% |
-| Three preceding lines at separate matches | 4 → 3 | −78.3% | −43.6% |
-| Extra line at eight matches | 3 → 3 | +11.8% | +1.7% |
+| Following line | 3 → 3 | −50.5% | −11.7% |
+| Preceding line | 4 → 3 | −60.1% | −32.7% |
+| Three preceding lines at separate matches | 4 → 3 | −78.1% | −43.6% |
+| Extra line at eight matches | 3 → 3 | +11.4% | +1.7% |
 
-For the following line the original strategy used `read_tool_result` with a literal query, returning up to 2,048 tokens. For preceding lines it used grep followed by reads starting 256 UTF-16 units before each hit. All three reads in the multiple-match case were requested in one model turn. The shorter excerpt helped even when the number of calls stayed the same.
+In the following-line case, we placed the code beyond the default 96-unit excerpt. The original strategy used `read_tool_result` with a literal query, returning up to 2,048 tokens. For preceding lines it used grep followed by reads starting 256 UTF-16 units before each hit. All three reads in the multiple-match case were requested in one model turn. The shorter excerpt helped even when the number of calls stayed the same.
 
-We used the default 8,192-token threshold and 128-token preview. The log tool returned a serialized string with escaped newlines, about 151 KB for 1,800 lines or 799 bytes for the nine-line inline control. The local HTTP endpoint followed a fixed strategy. CL100K_BASE estimates cover serialized messages, tool definitions and assistant responses at every turn. No remote model chose the tools. These measurements do not establish provider charges, cache behavior, accuracy on real tasks or end-to-end response time.
+We used the default 8,192-token threshold and 128-token preview. The log tool returned a serialized string with escaped newlines, about 151 KB for 1,800 events or 799 bytes for the nine-line inline control. The local HTTP endpoint followed a fixed strategy. CL100K_BASE estimates cover serialized messages, tool definitions and assistant responses at every turn. No remote model chose the tools. These measurements do not establish provider charges, cache behavior, accuracy on real tasks or end-to-end response time.
 
 ### Local retrieval time
 
-Median milliseconds per retrieval sequence, including all requested reads. Each cell compares the original strategy and implementation with the last column above. The source result was already stored. The timer excludes writes, model calls and HTTP transport.
+Median milliseconds per retrieval sequence, including all requested reads. Each cell compares the original strategy and implementation with the last column above. The source result was already stored. Each backend reused one reader across warm-up and measurement. Follow-up reads ran sequentially, including parsing the grep result and preparing read arguments. The timer excludes writes, model calls and HTTP transport.
 
 | Evidence | Files, ms | PostgreSQL, ms |
 | --- | ---: | ---: |
-| Code at match | 0.164 → 0.171 | 0.594 → 0.559 |
-| Following line | 0.220 → 0.176 | 0.679 → 0.566 |
-| Preceding line | 0.329 → 0.174 | 1.158 → 0.560 |
-| Three separate matches | 0.689 → 0.188 | 2.349 → 0.602 |
-| Unnecessary context at eight matches | 0.182 → 0.229 | 0.684 → 0.695 |
+| Code at match | 0.173 → 0.164 | 0.618 → 0.458 |
+| Following line | 0.229 → 0.169 | 0.682 → 0.468 |
+| Preceding line | 0.344 → 0.169 | 1.186 → 0.468 |
+| Three separate matches | 0.710 → 0.183 | 2.390 → 0.503 |
+| Unnecessary context at eight matches | 0.190 → 0.219 | 0.690 → 0.579 |
 
 We measured 16,000 sequences in four JVMs in original, new, new, original order. Each JVM used 30 warm-up rounds and 40 measured rounds per backend, with ten seeds for each of five cases in shuffled order. Each median covers 800 sequences. PostgreSQL used uncompressed ASCII data and native search on the same host. Small differences were sensitive to warm-up. The clearest benefit came from avoiding additional reads.
 
@@ -56,9 +56,26 @@ We measured 16,000 sequences in four JVMs in original, new, new, original order.
 
 We replayed the [2,000-line BGL log](https://github.com/logpai/loghub/blob/master/BGL/BGL_2k.log) through a Spring AI `ChatClient`. A scripted model requested the log, searched for a timestamp on line 1,522 and read the matching page. Each call stored 321,150 bytes, produced the expected record and executed the original tool once. No inference or MCP transport was timed.
 
+### Concurrent context search and read
+
+We measured **23,040 calls** on three fresh local PostgreSQL 17.12 databases. Each call saved the BGL log, requested `before: 1` and read a longer passage from `contentOffset`. Both implementations returned the expected record. The initial context implementation (`d7611ab`) had to locate the start of the excerpt again. Direct seeking (`c09d6b9`) reuses the verified ASCII mapping and avoids starting a separate Spring transaction for a standalone read. Connection checkouts fell from four to three per call. This comparison measures the combined changes.
+
+| Clients | Read path | Calls/s | p50 ms | p95 ms | p99 ms | Mean save ms | Mean grep ms | Mean read ms | Mean pool wait ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | Rescan | 278.04 | 22.59 | 47.66 | 111.50 | 17.51 | 3.60 | 6.33 | 0.06 |
+| 8 | Direct | 330.78 | 18.98 | 44.97 | 133.62 | 18.24 | 2.63 | 2.44 | 0.01 |
+| 24 | Rescan | 304.00 | 65.40 | 135.78 | 198.68 | 37.53 | 12.61 | 22.50 | 36.35 |
+| 24 | Direct | 355.96 | 54.44 | 119.68 | 203.43 | 39.83 | 11.72 | 10.15 | 30.82 |
+
+Direct seeking improved throughput in 20 of 24 paired rounds at eight clients (+19.0%) and 21 of 24 at 24 clients (+17.1%). **Tail latency remained variable.** The pooled p99 rose 19.8% and 2.4% respectively. The save phase took longest in all 58 slowest direct calls at eight clients and 46 of 58 at 24. This phase includes the source tool, serialization, pool acquisition and commit. At 24 clients, the ten-connection pool still accounted for 30.82 ms of the average 61.71 ms call. Do not add pool wait to the other phases.
+
+We sampled active PostgreSQL sessions every 50 ms across both paths, including warm-up. The most frequent waits were `Lock/extend` (growing a relation) and `LWLock/WALWrite` (writing the transaction log). The databases reported zero deadlocks. Sampling can miss short waits. No cleanup ran during this test. Plans on each database with 8,640 rows used the primary key for a range read and the expiry index for an ordered selection with no expired rows. Test deletion contention separately when [configuring cleanup](postgresql.md#manage-expiry-and-cleanup).
+
+Each database ran two Java 21 processes in alternating order with four active processors and a ten-connection HikariCP pool each. Each process warmed up with 240 calls per concurrency, then ran eight rounds of 240 calls per concurrency, alternating client order. Each table row pools 5,760 calls. Throughput divides calls by total batch time. Percentiles use nearest ranks. We used `EXTERNAL` storage and `max_wal_size=4GB` with `fsync`, `synchronous_commit` and `full_page_writes` enabled. The workload covers one late ASCII hit on the same host. It cannot predict throughput on a different disk or network.
+
 ### Isolating the native search setting
 
-We ran 11,520 calls with the same application in two Java 21 processes, changing only `spring.ai.tool-result-store.jdbc.native-search`. Each process used four active processors and a ten-connection HikariCP pool. The local PostgreSQL 17.12 server used `EXTERNAL` storage and `max_wal_size=4GB`. We kept `fsync`, `synchronous_commit` and `full_page_writes` enabled.
+In a separate experiment before line context was added, we ran 11,520 calls with the same application in two Java 21 processes, changing only `spring.ai.tool-result-store.jdbc.native-search`. Each process used four active processors and a ten-connection HikariCP pool. The local PostgreSQL 17.12 server used `EXTERNAL` storage and `max_wal_size=4GB`. We kept `fsync`, `synchronous_commit` and `full_page_writes` enabled.
 
 Each process warmed up with 240 calls at each concurrency. We then alternated process order and client count order for twelve rounds of 240 calls per combination. Each row covers 2,880 successful calls. Each call acquired a connection three times with native search enabled and four times with streaming.
 
