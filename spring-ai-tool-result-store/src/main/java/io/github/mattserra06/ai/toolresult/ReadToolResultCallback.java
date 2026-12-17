@@ -12,7 +12,12 @@ import java.util.UUID;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.exc.JacksonIOException;
+import tools.jackson.core.filter.FilteringParserDelegate;
+import tools.jackson.core.filter.JsonPointerBasedFilter;
+import tools.jackson.core.filter.TokenFilter;
+import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectReader;
 
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
@@ -23,7 +28,7 @@ import org.springframework.ai.tool.definition.ToolDefinition;
 /**
  * Reads one request's stored results and shares the same scope and positioning hints with
  * {@link GrepToolResultCallback}. Validate model arguments before accessing storage. Only
- * raw reads may reuse byte offsets or search in the store.
+ * raw reads may reuse text checkpoints or search in the store.
  */
 final class ReadToolResultCallback implements ToolCallback {
 
@@ -48,6 +53,11 @@ final class ReadToolResultCallback implements ToolCallback {
 				""")
 		.build();
 
+	// After seeking into an already validated document, enclosing delimiters
+	// and siblings will follow the one selected value.
+	private static final ObjectReader SINGLE_VALUE = ToolResultText.JSON.reader()
+		.without(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+
 	private final String scope;
 
 	private final ToolResultStore store;
@@ -65,6 +75,8 @@ final class ReadToolResultCallback implements ToolCallback {
 	// Spring AI normally passes the same immutable String back to the batch processor.
 	// Keep just the last measurement without extending the lifetime of the page.
 	private volatile PageMeasurement lastPage;
+
+	private volatile @Nullable SelectionPosition lastSelection;
 
 	ReadToolResultCallback(String scope, ToolResultStore store, ToolResultText text, int pageTokens) {
 		this(scope, store, text, pageTokens, ToolResultLimits.DEFAULT_MAX_SCAN_CHARS);
@@ -215,11 +227,14 @@ final class ReadToolResultCallback implements ToolCallback {
 
 	// A JSON selection has its own offsets. Never apply or populate raw byte hints.
 	private String readSelection(ToolResultKey key, Retrieval request) throws IOException {
-		try (InputStream stream = this.store.openStream(key, 0).orElse(null)) {
+		SelectionPosition hint = this.lastSelection;
+		long start = hint != null && hint.key().equals(key) && hint.pointer().equals(request.pointer())
+				? hint.byteOffset() : 0;
+		try (InputStream stream = this.store.openStream(key, start).orElse(null)) {
 			if (stream == null) {
 				return ToolResultText.error("Unknown or expired reference");
 			}
-			JsonNode selected = ToolResultText.JSON.reader().at(request.pointer()).readTree(stream);
+			JsonNode selected = start == 0 ? select(key, request.pointer(), stream) : SINGLE_VALUE.readTree(stream);
 			if (selected == null || selected.isMissingNode()) {
 				return ToolResultText.error("JSON Pointer not found");
 			}
@@ -238,6 +253,29 @@ final class ReadToolResultCallback implements ToolCallback {
 		catch (JacksonException | IllegalArgumentException ex) {
 			return ToolResultText.error("Invalid JSON or JSON Pointer");
 		}
+	}
+
+	// Use the same filter as ObjectReader.at(), but capture the UTF-8 token start.
+	// Only reuse it once readTree has validated the suffix of this immutable result.
+	private @Nullable JsonNode select(ToolResultKey key, String pointer, InputStream stream) {
+		var filter = new JsonPointerBasedFilter(pointer);
+		try (var parser = new FilteringParserDelegate(ToolResultText.JSON.createParser(stream), filter,
+				TokenFilter.Inclusion.ONLY_INCLUDE_ALL, false)) {
+			if (parser.nextToken() == null) {
+				return null;
+			}
+			long start = parser.currentTokenLocation().getByteOffset();
+			JsonNode selected = ToolResultText.JSON.reader().readTree(parser);
+			// Strings and containers are self-delimiting. Numbers in particular
+			// can require whitespace when reparsed at the root of a stream.
+			if (start > 0 && (selected.isString() || selected.isContainer())) {
+				this.lastSelection = new SelectionPosition(key, pointer, start);
+			}
+			return selected;
+		}
+	}
+
+	private record SelectionPosition(ToolResultKey key, String pointer, long byteOffset) {
 	}
 
 	private String scan(ToolResultKey key, ToolResultScanner scanner, Retrieval request, boolean raw)
